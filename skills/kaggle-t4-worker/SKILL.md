@@ -57,12 +57,19 @@ Whenever the plugin is used on a machine for the first time (or `~/.kaggle/antig
    & $KG $GUARD preflight --dir <job_dir> --project <project-lowercase> --timeout 600 --json
    ```
 
-### Step B — One-Shot Preflight Approval (HARD STOP before `push` / `dataset-create`)
+### Step B — One-Shot (or 2-Phase Conditional) Preflight Approval (HARD STOP before `push` / `dataset-create`)
 Using the JSON returned by `preflight`, send **one concise block** and wait for the user's explicit confirmation:
 - **Task & est. runtime:** What runs + smoke vs full + expected minutes + `--timeout` value.
 - **Quota:** `<remaining>h / <total>h` GPU, projected after timeout `<rem - timeout>h` vs reserve `2.0h` (resets `<refreshAt>`). If `< 2.0h`, warn loudly and ask whether to authorize `--allow-below-reserve`.
 - **Target & Virtual Collection:** `<kaggle-username>/antigravity-<project>-<job>` (≤ 50 chars, `private`, `NvidiaTeslaT4`, `TPU=off`) → collection `antigravity-<project>`.
 - **Data / Model Sources:** Exact repo/URL/ID + pinned revision/commit + license + any local upload size.
+- **Optional 2-Phase Conditional Approval:** For smoke-first jobs, the user can approve **both phases once** with telemetry gates (e.g., *"run 10-min smoke → if `peak_vram_pct < 85%` and auto-computed full `--timeout` keeps remaining quota `>= 2.0h`, auto-promote to full run"*). After smoke completes, run:
+  ```powershell
+  & $KG $GUARD preflight --dir <job_dir> --project <project-lowercase> `
+    --from-smoke <smoke_out_dir>/_run_result.json --json
+  ```
+  - If `ok == true` (exit `0`) and user pre-approved 2-phase promotion: set `SMOKE_MODE = False` and push immediately using `promotion.recommended_timeout_sec`.
+  - If `ok == false` (exit `2`): **HARD STOP** — report the breached gate (VRAM ≥ 85%, >12h limit, or quota reserve) and wait for user decision.
 
 ### Step C — Push (Only After Explicit User Approval)
 ```powershell
@@ -94,7 +101,7 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 | Command | Purpose |
 | :--- | :--- |
 | `doctor [--json] [--no-save]` | Inspect local OS/CPU/RAM/GPU/Python & setup readiness; save host-to-Kaggle compatibility profile. |
-| `preflight --project P --dir D [--timeout S] [--cpu-only] [--no-run] [--allow-below-reserve] [--refresh-host] [--json]` | Single-command preflight: auto-refresh stale host profile, validate dir, check timeout-aware quota vs `2.0h`, and emit dry-run approval JSON. |
+| `preflight --project P --dir D [--timeout S] [--from-smoke R] [--max-vram-pct 85] [--timeout-buffer 1.35] [--cpu-only] [--no-run] [--allow-below-reserve] [--refresh-host] [--json]` | Single-command preflight: refresh stale host profile, validate dir, evaluate optional 2-phase smoke telemetry gates (`peak_vram_pct < 85%`, auto `--timeout`), check quota vs `2.0h`, and emit dry-run approval JSON. |
 | `quota [--json]` | Weekly GPU/TPU quota vs `2.0h` minimum reserve buffer. |
 | `init --project P --job J [--dir D] [--cpu-only] [--requirements F] [--allow-torch-override] [--kernel-source ...] [--dataset-source ...] [--model-source ...]` | Scaffold `kernel-metadata.json` + starter script from `assets/` (with optional pinned packages). |
 | `bundle --project P --job J --src S --entry E [--dir D] [--cpu-only] [--requirements F] [--allow-torch-override]` | Deterministically bundle a multi-file Python project into self-contained `run.py` with SHA-256 check, env snapshot & receipt. |

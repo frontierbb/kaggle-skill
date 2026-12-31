@@ -14,10 +14,14 @@ Follow these conventions when writing jobs pushed by `kaggle_guard.py`.
 - Pin exact git commit SHAs when cloning repositories and exact HuggingFace commit SHAs/tags in `MODEL_REVISION`.
 - On every real `push`, `kaggle_guard.py` writes `run-manifest.json` in the job folder and records `code_sha256`, `metadata_sha256`, `bundle_sha256` (if bundled), `timeout_sec`, `git_commit`, and `git_dirty` in `~/.kaggle/antigravity_collections.yaml`.
 
-## 3. Smoke Test First
-- Start with `SMOKE_MODE = True` and a small subset/iteration count + short `--timeout` (e.g., `300`–`600`s).
-- Verify `status` exits `0` (`COMPLETE`), download outputs with `output`, confirm `_run_result.json` passes integrity checks, and inspect `logs`.
-- Only switch to `SMOKE_MODE = False` and full `--timeout` after the smoke run succeeds.
+## 3. Smoke Test First & 2-Phase Telemetry Promotion
+- Start with `SMOKE_MODE = True` (`SMOKE_SAMPLES` small, `FULL_SAMPLES` set to full dataset size) and a short `--timeout` (e.g., `600`s).
+- `assets/job_gpu_t4.py` automatically records `telemetry` in `_run_result.json`: `setup_sec`, `workload_sec`, `samples_processed`, `full_samples`, `samples_per_sec`, `estimated_full_sec`, `peak_vram_gb`, `total_vram_gb`, and `peak_vram_pct`.
+- If the user granted **2-phase conditional approval** in Step B, run:
+  ```powershell
+  & $KG $GUARD preflight --dir <job_dir> --project <p> --from-smoke <smoke_out>/_run_result.json --json
+  ```
+  `kaggle_guard.py` verifies `status == "ok"`, `peak_vram_pct < 85%`, auto-computes `--timeout` (`ceil(estimated_full_sec * 1.35)` rounded to 60s, max 12h), and verifies `remaining - auto_timeout >= 2.0h` before promoting to `SMOKE_MODE = False`.
 
 ## 4. Output Receipt Contract (`_run_result.json`)
 `assets/job_gpu_t4.py`, `assets/job_cpu.py`, and `bundle` runners write `/kaggle/working/_run_result.json` (overridable via `AG_OUTPUT_DIR` for local dry testing):

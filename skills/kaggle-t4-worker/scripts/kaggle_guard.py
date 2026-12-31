@@ -81,6 +81,10 @@ RECEIPT_FILENAME = "_run_result.json"
 MANIFEST_FILENAME = "run-manifest.json"
 HOST_PROFILE_FILENAME = "antigravity_host_profile.json"
 DEFAULT_PROFILE_MAX_AGE_HOURS = 168.0
+DEFAULT_SMOKE_MAX_VRAM_PCT = 85.0
+DEFAULT_FULL_TIMEOUT_BUFFER = 1.35
+DEFAULT_MIN_FULL_TIMEOUT_SEC = 300
+MAX_KAGGLE_TIMEOUT_SEC = 43200
 PLACEHOLDER_USERNAMES = {
     "",
     "<your-kaggle-username>",
@@ -1855,14 +1859,107 @@ def _load_or_refresh_host_profile(
     return profile, True
 
 
+def _evaluate_smoke_promotion(
+    smoke_path: Path,
+    cpu_only: bool,
+    max_vram_pct: float,
+    timeout_buffer: float,
+    min_full_timeout: int,
+) -> tuple[dict[str, Any], int | None, list[str]]:
+    """Evaluate smoke telemetry against VRAM/runtime gates and compute timeout."""
+    reasons: list[str] = []
+    if smoke_path.is_symlink():
+        return {}, None, [f"Smoke receipt must not be a symlink: {smoke_path}"]
+    rp = smoke_path.resolve()
+    if not rp.is_file():
+        return {}, None, [f"Smoke receipt not found: {rp}"]
+    try:
+        receipt = json.loads(rp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, None, [f"Invalid smoke receipt JSON ({rp.name}): {exc}"]
+    if not isinstance(receipt, dict):
+        return {}, None, [f"Smoke receipt {rp.name} must be a JSON object."]
+
+    if receipt.get("status") != "ok":
+        reasons.append(
+            f"Smoke run did not succeed (status={receipt.get('status')!r}); "
+            "cannot promote to full run."
+        )
+
+    telemetry = receipt.get("telemetry")
+    if not isinstance(telemetry, dict):
+        reasons.append("Smoke receipt is missing a 'telemetry' object.")
+        telemetry = {}
+
+    peak_vram_pct = telemetry.get("peak_vram_pct")
+    if not cpu_only:
+        if not isinstance(peak_vram_pct, (int, float)):
+            reasons.append(
+                "Smoke receipt missing numeric telemetry.peak_vram_pct for GPU gate."
+            )
+        elif float(peak_vram_pct) >= max_vram_pct:
+            reasons.append(
+                f"Smoke peak VRAM {float(peak_vram_pct):.2f}% reached/exceeded "
+                f"gate threshold ({max_vram_pct:.2f}%)."
+            )
+
+    est_full_sec = telemetry.get("estimated_full_sec")
+    recommended_timeout: int | None = None
+    if not isinstance(est_full_sec, (int, float)) or float(est_full_sec) <= 0.0:
+        reasons.append(
+            "Smoke receipt missing positive telemetry.estimated_full_sec "
+            "to auto-compute --timeout."
+        )
+    else:
+        buffered = math.ceil(float(est_full_sec) * timeout_buffer)
+        rounded = max(min_full_timeout, ((buffered + 59) // 60) * 60)
+        if rounded > MAX_KAGGLE_TIMEOUT_SEC:
+            reasons.append(
+                f"Auto-computed full timeout ({rounded}s = {rounded / 3600.0:.2f}h) "
+                f"exceeds Kaggle's {MAX_KAGGLE_TIMEOUT_SEC}s (12.0h) single-run limit."
+            )
+        else:
+            recommended_timeout = rounded
+
+    promotion = {
+        "smoke_receipt": str(rp),
+        "smoke_status": receipt.get("status"),
+        "peak_vram_gb": telemetry.get("peak_vram_gb"),
+        "total_vram_gb": telemetry.get("total_vram_gb"),
+        "peak_vram_pct": peak_vram_pct,
+        "max_vram_pct_gate": max_vram_pct,
+        "samples_per_sec": telemetry.get("samples_per_sec"),
+        "estimated_full_sec": est_full_sec,
+        "timeout_buffer": timeout_buffer,
+        "recommended_timeout_sec": recommended_timeout,
+        "gates_passed": len(reasons) == 0,
+    }
+    return promotion, recommended_timeout, reasons
+
+
 def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     """Run host check, validate, timeout-aware quota check, and dry-run in one call."""
     blocked_reasons: list[str] = []
     warnings: list[str] = []
 
-    if not (60 <= args.timeout <= 43200):
+    effective_timeout = args.timeout
+    promotion_block: dict[str, Any] | None = None
+    if args.from_smoke:
+        promotion_block, auto_timeout, promo_reasons = _evaluate_smoke_promotion(
+            Path(args.from_smoke),
+            cpu_only=args.cpu_only,
+            max_vram_pct=args.max_vram_pct,
+            timeout_buffer=args.timeout_buffer,
+            min_full_timeout=args.min_full_timeout,
+        )
+        blocked_reasons.extend(promo_reasons)
+        if auto_timeout is not None:
+            effective_timeout = auto_timeout
+
+    if not (60 <= effective_timeout <= MAX_KAGGLE_TIMEOUT_SEC):
         blocked_reasons.append(
-            f"--timeout must be between 60 and 43200 seconds (got {args.timeout})."
+            f"--timeout must be between 60 and {MAX_KAGGLE_TIMEOUT_SEC} seconds "
+            f"(got {effective_timeout})."
         )
 
     profile, refreshed = _load_or_refresh_host_profile(
@@ -1892,7 +1989,7 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             blocked_reasons.append(str(exc))
 
     resolved_dir = job_dir.resolve()
-    timeout_h = round(args.timeout / 3600.0, 2)
+    timeout_h = round(effective_timeout / 3600.0, 2)
     quota_block: dict[str, Any] = {
         "gpu_quota_required": not args.cpu_only and not args.no_run,
         "reserve_hours": cfg["reserve_hours"],
@@ -1914,7 +2011,7 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                     "Could not parse remaining GPU quota from `kaggle quota` output."
                 )
             else:
-                projected = round(rem - (args.timeout / 3600.0), 2)
+                projected = round(rem - (effective_timeout / 3600.0), 2)
                 below = rem < reserve_h or projected < reserve_h
                 quota_block.update(
                     {
@@ -1964,7 +2061,7 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "-p",
             str(resolved_dir),
             "--timeout",
-            str(args.timeout),
+            str(effective_timeout),
         ]
         if not args.cpu_only:
             kaggle_args.extend(["--accelerator", ALLOWED_MACHINE_SHAPE])
@@ -1982,7 +2079,7 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "is_private": meta["is_private"],
             "machine_shape": shape_label,
             "enable_tpu": meta["enable_tpu"],
-            "timeout_sec": args.timeout,
+            "timeout_sec": effective_timeout,
             "timeout_hours": timeout_h,
             "kaggle_url": f"https://www.kaggle.com/code/{username}/{slug}",
             "kaggle_search_url": (
@@ -1997,6 +2094,8 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         }
 
     ok = len(blocked_reasons) == 0
+    if promotion_block is not None:
+        promotion_block["ready_to_promote"] = ok
     report: dict[str, Any] = {
         "ok": ok,
         "blocked_reasons": blocked_reasons,
@@ -2006,6 +2105,7 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "compatibility": profile.get("compatibility") or {},
         "target": target_block,
         "quota": quota_block,
+        "promotion": promotion_block,
         "sources": sources,
         "artifacts": artifacts_block,
         "dry_run_command": dry_run_command,
@@ -2020,7 +2120,15 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             print(
                 f"  Target:  {target_block['id']} | "
                 f"shape={target_block['machine_shape']} | "
-                f"timeout={args.timeout}s | coll={target_block['collection']}"
+                f"timeout={effective_timeout}s | coll={target_block['collection']}"
+            )
+        if promotion_block:
+            print(
+                f"  Smoke:   vram={promotion_block['peak_vram_pct']}% "
+                f"(gate < {promotion_block['max_vram_pct_gate']}%) | "
+                f"sps={promotion_block['samples_per_sec']} | "
+                f"est_full={promotion_block['estimated_full_sec']}s -> "
+                f"auto_timeout={promotion_block['recommended_timeout_sec']}s"
             )
         if quota_block.get("gpu_remaining_h") is not None:
             print(
@@ -2731,6 +2839,32 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_PROFILE_MAX_AGE_HOURS,
         help="Auto-refresh host profile when older than this many hours (default 168).",
+    )
+    p_pf.add_argument(
+        "--from-smoke",
+        default=None,
+        help=(
+            "Path to smoke _run_result.json to evaluate VRAM/ETA gates and "
+            "auto-compute full --timeout."
+        ),
+    )
+    p_pf.add_argument(
+        "--max-vram-pct",
+        type=float,
+        default=DEFAULT_SMOKE_MAX_VRAM_PCT,
+        help="Max allowed smoke peak VRAM %% for 2-phase promotion (default 85.0).",
+    )
+    p_pf.add_argument(
+        "--timeout-buffer",
+        type=float,
+        default=DEFAULT_FULL_TIMEOUT_BUFFER,
+        help="Safety multiplier applied to estimated_full_sec (default 1.35).",
+    )
+    p_pf.add_argument(
+        "--min-full-timeout",
+        type=int,
+        default=DEFAULT_MIN_FULL_TIMEOUT_SEC,
+        help="Minimum auto-computed full timeout in seconds (default 300).",
     )
     p_pf.add_argument("--source", action="append", default=[])
     p_pf.add_argument("--json", action="store_true")

@@ -24,6 +24,8 @@ MODEL_ID = ""
 MODEL_REVISION = ""
 SEED = 42
 SMOKE_MODE = True  # Set False only after smoke run passes and receipt is verified
+SMOKE_SAMPLES = 8
+FULL_SAMPLES = 1000
 PINNED_PACKAGES: list[str] = []  # __PINNED_PACKAGES__
 OUTPUT_DIR = Path(os.environ.get("AG_OUTPUT_DIR", "/kaggle/working"))
 RECEIPT_PATH = OUTPUT_DIR / "_run_result.json"
@@ -104,19 +106,53 @@ def _collect_outputs(output_dir: Path, paths: list[Path]) -> list[dict[str, Any]
     return records
 
 
-def run_workload(output_dir: Path, smoke_mode: bool) -> list[Path]:
+def run_workload(
+    output_dir: Path, smoke_mode: bool, metrics: dict[str, Any]
+) -> list[Path]:
     """Implement the CPU job here and return every output file to verify."""
+    n_samples = SMOKE_SAMPLES if smoke_mode else FULL_SAMPLES
     marker = output_dir / ("smoke_output.json" if smoke_mode else "output.json")
-    payload = {"job": JOB_SLUG, "smoke_mode": smoke_mode, "seed": SEED}
+    payload = {
+        "job": JOB_SLUG,
+        "smoke_mode": smoke_mode,
+        "samples": n_samples,
+        "seed": SEED,
+    }
     marker.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    metrics["samples_processed"] = n_samples
+    metrics["full_samples"] = FULL_SAMPLES
     print(f"[TODO] Replace run_workload(); wrote {marker}", flush=True)
     return [marker]
+
+
+def _build_telemetry(
+    setup_sec: float, workload_sec: float, metrics: dict[str, Any]
+) -> dict[str, Any]:
+    samples = int(metrics.get("samples_processed") or 0)
+    full_samples = int(metrics.get("full_samples") or FULL_SAMPLES)
+    sps = round(samples / workload_sec, 4) if samples > 0 and workload_sec > 0 else 0.0
+    est_full_sec = (
+        round(setup_sec + (full_samples / sps), 2)
+        if sps > 0 and full_samples > 0
+        else None
+    )
+    return {
+        "setup_sec": round(setup_sec, 3),
+        "workload_sec": round(workload_sec, 3),
+        "samples_processed": samples,
+        "full_samples": full_samples,
+        "samples_per_sec": sps,
+        "estimated_full_sec": est_full_sec,
+        "peak_vram_gb": None,
+        "total_vram_gb": None,
+        "peak_vram_pct": None,
+    }
 
 
 def main() -> int:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     started_at = _utc_now()
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     random.seed(SEED)
     hardware = {
         "kind": "CPU",
@@ -143,16 +179,29 @@ def main() -> int:
             "model_id": MODEL_ID,
             "model_revision": MODEL_REVISION,
             "seed": SEED,
+            "smoke_samples": SMOKE_SAMPLES,
+            "full_samples": FULL_SAMPLES,
             "pinned_packages": PINNED_PACKAGES,
         },
         "hardware": hardware,
         "packages": {},
+        "telemetry": {},
         "outputs": [],
+    }
+    metrics: dict[str, Any] = {
+        "samples_processed": SMOKE_SAMPLES if SMOKE_MODE else FULL_SAMPLES,
+        "full_samples": FULL_SAMPLES,
     }
     try:
         _install_pinned_packages(PINNED_PACKAGES)
         receipt["packages"] = _collect_packages_snapshot(PINNED_PACKAGES)
-        produced = run_workload(OUTPUT_DIR, smoke_mode=SMOKE_MODE)
+        setup_sec = time.perf_counter() - t0
+        t_work0 = time.perf_counter()
+        produced = run_workload(OUTPUT_DIR, smoke_mode=SMOKE_MODE, metrics=metrics)
+        workload_sec = max(time.perf_counter() - t_work0, 1e-6)
+        receipt["telemetry"] = _build_telemetry(
+            setup_sec=setup_sec, workload_sec=workload_sec, metrics=metrics
+        )
         receipt["outputs"] = _collect_outputs(OUTPUT_DIR, produced)
         receipt["status"] = "ok"
         return 0
@@ -165,7 +214,7 @@ def main() -> int:
         return 1
     finally:
         receipt["finished_at_utc"] = _utc_now()
-        receipt["duration_sec"] = round(time.monotonic() - t0, 3)
+        receipt["duration_sec"] = round(time.perf_counter() - t0, 3)
         RECEIPT_PATH.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         print(
             f"[RECEIPT] status={receipt['status']} -> {RECEIPT_PATH}",

@@ -24,6 +24,8 @@ MODEL_ID = ""  # e.g. "org/model-name"
 MODEL_REVISION = ""  # Pin exact commit SHA or release tag before full runs
 SEED = 42
 SMOKE_MODE = True  # Set False only after smoke run passes and receipt is verified
+SMOKE_SAMPLES = 8  # Sample count processed in smoke mode for telemetry estimation
+FULL_SAMPLES = 1000  # Target sample count for full run ETA projection
 PINNED_PACKAGES: list[str] = []  # __PINNED_PACKAGES__
 OUTPUT_DIR = Path(os.environ.get("AG_OUTPUT_DIR", "/kaggle/working"))
 RECEIPT_PATH = OUTPUT_DIR / "_run_result.json"
@@ -128,12 +130,51 @@ def _check_gpu() -> dict[str, Any]:
     random.seed(SEED)
     torch.manual_seed(SEED)
     torch.cuda.manual_seed_all(SEED)
+    for i in range(count):
+        torch.cuda.reset_peak_memory_stats(i)
     return {
         "kind": "NvidiaTeslaT4",
         "devices": devices,
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "python": platform.python_version(),
+    }
+
+
+def _collect_gpu_peak_vram() -> dict[str, Any]:
+    import torch
+
+    per_device: list[dict[str, Any]] = []
+    max_pct = 0.0
+    max_peak_gb = 0.0
+    max_total_gb = 0.0
+    for i in range(torch.cuda.device_count()):
+        total_b = torch.cuda.get_device_properties(i).total_memory
+        alloc_b = torch.cuda.max_memory_allocated(i)
+        res_b = torch.cuda.max_memory_reserved(i)
+        peak_b = max(alloc_b, res_b)
+        total_gb = round(total_b / (1024**3), 3)
+        alloc_gb = round(alloc_b / (1024**3), 3)
+        res_gb = round(res_b / (1024**3), 3)
+        peak_pct = round((peak_b / total_b) * 100.0, 2) if total_b > 0 else 0.0
+        per_device.append(
+            {
+                "index": i,
+                "peak_allocated_gb": alloc_gb,
+                "peak_reserved_gb": res_gb,
+                "total_gb": total_gb,
+                "peak_pct": peak_pct,
+            }
+        )
+        if peak_pct >= max_pct:
+            max_pct = peak_pct
+            max_peak_gb = round(peak_b / (1024**3), 3)
+            max_total_gb = total_gb
+    return {
+        "peak_vram_gb": max_peak_gb,
+        "total_vram_gb": max_total_gb,
+        "peak_vram_pct": max_pct,
+        "per_device_peak_vram": per_device,
     }
 
 
@@ -155,23 +196,61 @@ def _collect_outputs(output_dir: Path, paths: list[Path]) -> list[dict[str, Any]
     return records
 
 
-def run_workload(output_dir: Path, smoke_mode: bool) -> list[Path]:
+def run_workload(
+    output_dir: Path, smoke_mode: bool, metrics: dict[str, Any]
+) -> list[Path]:
     """Implement the GPU job here and return every output file to verify.
+
+    Update `metrics["samples_processed"]` (and optionally `metrics["full_samples"]`)
+    so `_run_result.json` reports accurate throughput and full-run ETA telemetry.
 
     Note: T4 is Turing sm_75 — no native bfloat16 tensor cores and no flash-attn.
     Use torch.float16 or torch.float32 with attn_implementation="sdpa" or "eager".
     """
+    n_samples = SMOKE_SAMPLES if smoke_mode else FULL_SAMPLES
     marker = output_dir / ("smoke_output.json" if smoke_mode else "output.json")
-    payload = {"job": JOB_SLUG, "smoke_mode": smoke_mode, "seed": SEED}
+    payload = {
+        "job": JOB_SLUG,
+        "smoke_mode": smoke_mode,
+        "samples": n_samples,
+        "seed": SEED,
+    }
     marker.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    metrics["samples_processed"] = n_samples
+    metrics["full_samples"] = FULL_SAMPLES
     print(f"[TODO] Replace run_workload(); wrote {marker}", flush=True)
     return [marker]
+
+
+def _build_telemetry(
+    setup_sec: float,
+    workload_sec: float,
+    metrics: dict[str, Any],
+    vram_stats: dict[str, Any],
+) -> dict[str, Any]:
+    samples = int(metrics.get("samples_processed") or 0)
+    full_samples = int(metrics.get("full_samples") or FULL_SAMPLES)
+    sps = round(samples / workload_sec, 4) if samples > 0 and workload_sec > 0 else 0.0
+    est_full_sec = (
+        round(setup_sec + (full_samples / sps), 2)
+        if sps > 0 and full_samples > 0
+        else None
+    )
+    return {
+        "setup_sec": round(setup_sec, 3),
+        "workload_sec": round(workload_sec, 3),
+        "samples_processed": samples,
+        "full_samples": full_samples,
+        "samples_per_sec": sps,
+        "estimated_full_sec": est_full_sec,
+        **vram_stats,
+    }
 
 
 def main() -> int:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     started_at = _utc_now()
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     hardware: dict[str, Any] = {"python": platform.python_version()}
 
     if MODEL_ID and not MODEL_REVISION:
@@ -192,22 +271,50 @@ def main() -> int:
             "model_id": MODEL_ID,
             "model_revision": MODEL_REVISION,
             "seed": SEED,
+            "smoke_samples": SMOKE_SAMPLES,
+            "full_samples": FULL_SAMPLES,
             "pinned_packages": PINNED_PACKAGES,
         },
         "hardware": hardware,
         "packages": {},
+        "telemetry": {},
         "outputs": [],
     }
+    metrics: dict[str, Any] = {
+        "samples_processed": SMOKE_SAMPLES if SMOKE_MODE else FULL_SAMPLES,
+        "full_samples": FULL_SAMPLES,
+    }
+    gpu_ready = False
+    setup_sec = 0.0
+    t_work0: float | None = None
     try:
         hardware = _check_gpu()
+        gpu_ready = True
         receipt["hardware"] = hardware
         _install_pinned_packages(PINNED_PACKAGES)
         receipt["packages"] = _collect_packages_snapshot(PINNED_PACKAGES)
-        produced = run_workload(OUTPUT_DIR, smoke_mode=SMOKE_MODE)
+        setup_sec = time.perf_counter() - t0
+        t_work0 = time.perf_counter()
+        produced = run_workload(OUTPUT_DIR, smoke_mode=SMOKE_MODE, metrics=metrics)
+        workload_sec = max(time.perf_counter() - t_work0, 1e-6)
+        receipt["telemetry"] = _build_telemetry(
+            setup_sec=setup_sec,
+            workload_sec=workload_sec,
+            metrics=metrics,
+            vram_stats=_collect_gpu_peak_vram(),
+        )
         receipt["outputs"] = _collect_outputs(OUTPUT_DIR, produced)
         receipt["status"] = "ok"
         return 0
     except BaseException as exc:
+        if gpu_ready:
+            work_elapsed = time.perf_counter() - t_work0 if t_work0 is not None else 0.0
+            receipt["telemetry"] = _build_telemetry(
+                setup_sec=setup_sec,
+                workload_sec=work_elapsed,
+                metrics=metrics,
+                vram_stats=_collect_gpu_peak_vram(),
+            )
         receipt["status"] = "error"
         receipt["error_type"] = type(exc).__name__
         receipt["error_message"] = str(exc)
@@ -216,7 +323,7 @@ def main() -> int:
         return 1
     finally:
         receipt["finished_at_utc"] = _utc_now()
-        receipt["duration_sec"] = round(time.monotonic() - t0, 3)
+        receipt["duration_sec"] = round(time.perf_counter() - t0, 3)
         RECEIPT_PATH.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         print(
             f"[RECEIPT] status={receipt['status']} -> {RECEIPT_PATH}",

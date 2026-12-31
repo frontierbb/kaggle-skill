@@ -80,17 +80,23 @@ Using the JSON returned by `preflight`, send **one concise block** and wait for 
 
 Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout`) before launching the full run.
 
-### Step D — Wait Without Polling, Verify Status, Download & Report Honestly
-- **Never** poll in a shell `sleep` loop. Use the `schedule` tool (one-shot timer matching estimated runtime).
-- Check progress & download:
+### Step D — Backoff Monitoring, Auto-Diagnose, Download & Honest Reporting
+- **Never** poll in a shell `sleep` loop. Use `schedule` one-shot timers with **early-gate backoff** (checkpoints are also emitted in `preflight --json` under `monitoring_schedule` and printed after `push`):
+  1. **Early Startup Gate (3–5 min, `180s–240s`):** Schedule the first one-shot check 3–5 minutes after `push` to catch package install failures (`DEP_CONFLICT`), syntax errors (`SYNTAX_OR_NAME_ERROR`), T4 `sm_75` incompatibilities (`SM75_DTYPE_UNSUPPORTED`), or immediate `CUDA_OOM` without wasting hours.
+  2. **Backoff to ETA:** If still `RUNNING` after the early gate, schedule the next check at the mid-run checkpoint (for jobs >= 1h, e.g. 30 min) and/or at estimated completion, then 5-min (`300s`) follow-up backoff if still running near ETA.
+- Check progress, diagnose errors, & download:
   ```powershell
   & $KG $GUARD status antigravity-<project>-<job> --with-quota
+  # On ERROR/CANCELLED (exit 3) or suspicious early stall, run structured diagnosis first:
+  & $KG $GUARD diagnose antigravity-<project>-<job> --json
+  # Only pull raw logs if diagnose returns UNKNOWN_ERROR or extra context is needed:
   & $KG $GUARD logs antigravity-<project>-<job> --tail 120
   & $KG $GUARD files antigravity-<project>-<job>
   & $KG $GUARD output antigravity-<project>-<job> --out <local_output_dir>
   ```
-- **Failure transparency:**
+- **Failure transparency & structured diagnosis:**
   - `status` exits **`3`** on `ERROR` or `CANCELLED` (not `0`).
+  - `diagnose <slug> --json` classifies full logs into structured codes (`CUDA_OOM`, `SM75_DTYPE_UNSUPPORTED`, `DISK_LIMIT_20GB`, `DEP_CONFLICT`, `HARDWARE_GUARD_ABORT`, `SYNTAX_OR_NAME_ERROR`, `AUTH_OR_NETWORK_ERROR`, `CPU_RAM_OOM`, `TIMEOUT_OR_CANCELLED`, or `UNKNOWN_ERROR` with tail excerpt) plus actionable fix suggestions (exits `3` on failure, `0` when healthy/in-progress).
   - `output` checks kernel status first and refuses to download non-`COMPLETE` runs unless `--allow-failed` is passed explicitly.
   - When `_run_result.json` is present, `output` verifies `status == "ok"` and every output file's existence, `size_bytes`, and `sha256` (exits `3` on mismatch/error).
 
@@ -110,6 +116,7 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 | `list (--project P \| --all-antigravity) [--include-legacy]` | List only `antigravity-*` kernels (personal notebooks hidden). |
 | `status <slug> [--with-quota] [--json]` | Check status (`0` COMPLETE/RUNNING/QUEUED, `3` ERROR/CANCELLED, `1` UNKNOWN/CLI error). |
 | `logs <slug> [--tail 120]` | Print latest execution logs (never streams/blocks). |
+| `diagnose <slug> [--tail 25] [--json]` | Classify kernel logs into structured error codes (`CUDA_OOM`, `SM75_DTYPE_UNSUPPORTED`, `DISK_LIMIT_20GB`, `DEP_CONFLICT`, etc.) with fix suggestions (`0` healthy/in-progress, `3` error). |
 | `files <slug>` | List output files produced by latest run. |
 | `output <slug> --out <dir> [--allow-failed]` | Verify `COMPLETE` status, download outputs, and validate `_run_result.json` SHA-256 integrity. |
 | `dataset-init --project P --name N --dir D` | Create `dataset-metadata.json` (`antigravity-<P>-data-<N>`, ≤ 50 chars). |

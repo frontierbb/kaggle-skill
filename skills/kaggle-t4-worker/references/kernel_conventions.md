@@ -113,3 +113,14 @@ Kaggle `kernels push` uploads **only `code_file`**. `kaggle_guard.py validate` b
    Clone at a pinned commit SHA into `/tmp/<repo>` inside a self-contained job script.
 3. **Large local files, weights, or datasets:**
    After explicit user approval, upload as a private dataset via `dataset-init` + `dataset-create` (`antigravity-<project>-data-<name>`).
+
+## 7. Backoff Monitoring & Structured Diagnosis (`diagnose`)
+- **Early-gate backoff schedule (Step D):** Never wait until the end of a multi-hour run before checking status.
+  - Schedule Check 1 at **3–5 minutes (`180s–240s`)** after `push` to catch package conflicts, syntax errors, T4 `sm_75` incompatibilities, or immediate OOM on model load.
+  - If still `RUNNING`, schedule the next one-shot timer using backoff checkpoints from `preflight --json` (`monitoring_schedule.checkpoints_sec`, e.g. 30 min mid-run for jobs ≥ 1h, then ETA, then 5 min follow-up).
+- **Structured error codes (`kaggle_guard.py diagnose <slug> --json`):**
+  - `CUDA_OOM`: T4 15 GB VRAM exhausted → reduce batch size, add grad accumulation/checkpointing, quantize (4-bit/8-bit), or shard across both T4s (`device_map="auto"`).
+  - `SM75_DTYPE_UNSUPPORTED`: `bfloat16` or `flash_attn` on Turing `sm_75` → switch to `torch.float16` + `attn_implementation="sdpa"`.
+  - `DISK_LIMIT_20GB`: `/kaggle/working` cap exceeded → move HF/tmp caches to `/tmp` (`HF_HOME=/tmp/hf_cache`), prune checkpoints (`save_total_limit=1`).
+  - `DEP_CONFLICT`: `pip` resolver conflict, missing module, or PyTorch ABI mismatch → keep Kaggle's PyTorch+CUDA, use Tier 1 `--requirements` or Tier 2 `/tmp` `uv` venv, or `bundle` local modules.
+  - Also detects `HARDWARE_GUARD_ABORT`, `SYNTAX_OR_NAME_ERROR`, `AUTH_OR_NETWORK_ERROR`, `CPU_RAM_OOM`, `TIMEOUT_OR_CANCELLED`, and falls back to `UNKNOWN_ERROR` with `tail_excerpt`.

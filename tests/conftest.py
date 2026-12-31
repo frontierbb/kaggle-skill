@@ -83,6 +83,13 @@ if args[:2] == ["kernels", "list"]:
     print(state.get("list_stdout", "ref,title,author,lastRunTime\\n"))
     sys.exit(0)
 
+if args[:2] == ["kernels", "logs"]:
+    if state.get("logs_rc", 0) != 0:
+        print(state.get("logs_err", "logs error"), file=sys.stderr)
+        sys.exit(state["logs_rc"])
+    print(state.get("logs_stdout", "[INFO] Running job...\\n[RECEIPT] status=ok\\n"))
+    sys.exit(0)
+
 if args[:2] == ["datasets", "create"]:
     print("Dataset created.")
     sys.exit(state.get("dataset_rc", 0))

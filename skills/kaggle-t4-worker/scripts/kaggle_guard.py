@@ -85,6 +85,284 @@ DEFAULT_SMOKE_MAX_VRAM_PCT = 85.0
 DEFAULT_FULL_TIMEOUT_BUFFER = 1.35
 DEFAULT_MIN_FULL_TIMEOUT_SEC = 300
 MAX_KAGGLE_TIMEOUT_SEC = 43200
+DEFAULT_DIAGNOSE_TAIL_LINES = 25
+EARLY_CHECK_MIN_SEC = 180
+EARLY_CHECK_LONG_SEC = 240
+FOLLOWUP_BACKOFF_SEC = 300
+
+# Structured diagnostic rules ordered by root-cause specificity.
+DIAGNOSE_RULES: list[dict[str, Any]] = [
+    {
+        "code": "CUDA_OOM",
+        "category": "gpu_memory",
+        "summary": "GPU out of memory on Kaggle Dual T4 (15 GB per GPU).",
+        "retryable_after_fix": True,
+        "early_fatal": True,
+        "patterns": [
+            re.compile(r"torch\.(?:cuda\.)?OutOfMemoryError", re.IGNORECASE),
+            re.compile(r"CUDA out of memory", re.IGNORECASE),
+            re.compile(r"CUBLAS_STATUS_ALLOC_FAILED", re.IGNORECASE),
+            re.compile(r"CUDA error:\s*out of memory", re.IGNORECASE),
+        ],
+        "suggestions": [
+            (
+                "Reduce batch_size / per_device_train_batch_size and increase "
+                "gradient_accumulation_steps."
+            ),
+            (
+                "Enable gradient_checkpointing and/or 4-bit/8-bit quantization "
+                "(bitsandbytes)."
+            ),
+            (
+                "Shard large models across both T4 GPUs with device_map='auto' "
+                "(2 x 15 GB VRAM) and call torch.cuda.empty_cache()."
+            ),
+            (
+                "Run a short SMOKE_MODE=True check first to verify "
+                "peak_vram_pct < 85% via `preflight --from-smoke`."
+            ),
+        ],
+    },
+    {
+        "code": "SM75_DTYPE_UNSUPPORTED",
+        "category": "gpu_compatibility",
+        "summary": (
+            "Unsupported dtype or kernel for Kaggle Dual T4 Turing architecture "
+            "(sm_75)."
+        ),
+        "retryable_after_fix": True,
+        "early_fatal": True,
+        "patterns": [
+            re.compile(
+                r"BFloat16 is only supported on GPUs with compute capability",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"(?:bfloat16|bf16).{0,40}not supported|"
+                r"unsupported.{0,40}(?:bfloat16|bf16)",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"FlashAttention only supports Ampere GPUs or newer",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"(?:flash_attn|flash-attn|flash_attention_2).{0,50}"
+                r"(?:sm_75|compute capability|not supported|No module named)",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"No module named ['\"]flash_attn['\"]",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"(?:sm_75|compute capability\s*7\.5).{0,40}not supported",
+                re.IGNORECASE,
+            ),
+        ],
+        "suggestions": [
+            (
+                "Replace bfloat16 / bf16=True with torch.float16 / fp16=True "
+                "(T4 sm_75 lacks native bf16)."
+            ),
+            (
+                "Use capability-aware dtype: torch.bfloat16 if "
+                "torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16."
+            ),
+            (
+                "Replace flash_attention_2 / flash_attn with "
+                "attn_implementation='sdpa' or 'eager'."
+            ),
+        ],
+    },
+    {
+        "code": "DISK_LIMIT_20GB",
+        "category": "storage",
+        "summary": "Exceeded Kaggle /kaggle/working (~20 GB) or container disk quota.",
+        "retryable_after_fix": True,
+        "early_fatal": True,
+        "patterns": [
+            re.compile(r"No space left on device", re.IGNORECASE),
+            re.compile(r"Disk quota exceeded", re.IGNORECASE),
+            re.compile(r"Insufficient disk space", re.IGNORECASE),
+            re.compile(r"Errno 28\b", re.IGNORECASE),
+        ],
+        "suggestions": [
+            (
+                "Redirect caches and temp files to /tmp (HF_HOME=/tmp/hf_cache, "
+                "TMPDIR=/tmp) instead of /kaggle/working."
+            ),
+            (
+                "Limit saved checkpoints (save_total_limit=1 or 2) and delete "
+                "intermediate files before final save."
+            ),
+            (
+                "Filter unnecessary model shards/weights when downloading from "
+                "HuggingFace (allow_patterns / ignore_patterns)."
+            ),
+        ],
+    },
+    {
+        "code": "DEP_CONFLICT",
+        "category": "environment",
+        "summary": (
+            "Python package dependency conflict, missing module, or ABI mismatch."
+        ),
+        "retryable_after_fix": True,
+        "early_fatal": False,
+        "patterns": [
+            re.compile(r"ResolutionImpossible", re.IGNORECASE),
+            re.compile(
+                r"Cannot install .+ because these package versions have "
+                r"conflicting dependencies",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"pip's dependency resolver does not currently take into account",
+                re.IGNORECASE,
+            ),
+            re.compile(r"ModuleNotFoundError:\s*No module named", re.IGNORECASE),
+            re.compile(
+                r"ImportError:\s*(?:cannot import name|.+undefined symbol)",
+                re.IGNORECASE,
+            ),
+            re.compile(r"No matching distribution found for", re.IGNORECASE),
+            re.compile(
+                r"AttributeError:\s*module 'torch' has no attribute",
+                re.IGNORECASE,
+            ),
+        ],
+        "suggestions": [
+            (
+                "Keep Kaggle's preinstalled PyTorch+CUDA; omit "
+                "torch/torchvision/torchaudio from --requirements."
+            ),
+            (
+                "Pin compatible upper-level packages via "
+                "`init/bundle --requirements <file>` (Tier 1)."
+            ),
+            (
+                "If dependencies still conflict with Kaggle's Python/packages, "
+                "isolate them in a /tmp uv venv (Tier 2 in kernel_conventions.md)."
+            ),
+            (
+                "If ModuleNotFoundError refers to a local project module, "
+                "package all files with `kaggle_guard.py bundle --src <dir> "
+                "--entry <entry>`."
+            ),
+        ],
+    },
+    {
+        "code": "HARDWARE_GUARD_ABORT",
+        "category": "hardware",
+        "summary": (
+            "Kernel aborted because expected NVIDIA Dual T4 GPU was not attached."
+        ),
+        "retryable_after_fix": True,
+        "early_fatal": True,
+        "patterns": [
+            re.compile(r"\[ABORT\]\s*No CUDA GPU detected", re.IGNORECASE),
+            re.compile(r"\[ABORT\]\s*Expected NVIDIA Tesla T4", re.IGNORECASE),
+        ],
+        "suggestions": [
+            (
+                "Verify kernel-metadata.json has enable_gpu=true, "
+                "enable_tpu=false, machine_shape='NvidiaTeslaT4'."
+            ),
+            "Re-push without --cpu-only via `kaggle_guard.py push`.",
+        ],
+    },
+    {
+        "code": "SYNTAX_OR_NAME_ERROR",
+        "category": "code",
+        "summary": "Python syntax, indentation, or undefined name error in job script.",
+        "retryable_after_fix": True,
+        "early_fatal": True,
+        "patterns": [
+            re.compile(r"\b(?:SyntaxError|IndentationError|TabError|NameError):"),
+        ],
+        "suggestions": [
+            (
+                "Fix the reported line locally and run `python -m py_compile "
+                "<script>` plus `kaggle_guard.py validate` before re-pushing."
+            ),
+        ],
+    },
+    {
+        "code": "AUTH_OR_NETWORK_ERROR",
+        "category": "network",
+        "summary": (
+            "Failed to access remote model/data repository "
+            "(auth, gated repo, or network)."
+        ),
+        "retryable_after_fix": True,
+        "early_fatal": False,
+        "patterns": [
+            re.compile(r"GatedRepoError|RepositoryNotFoundError", re.IGNORECASE),
+            re.compile(r"\b(?:401|403)\s+Client Error\b", re.IGNORECASE),
+            re.compile(
+                r"Temporary failure in name resolution|MaxRetryError|ReadTimeoutError",
+                re.IGNORECASE,
+            ),
+        ],
+        "suggestions": [
+            (
+                "Verify kernel-metadata.json has enable_internet=true "
+                "(do not pass --no-internet for HF/GitHub downloads)."
+            ),
+            (
+                "Confirm the HuggingFace/GitHub repo and pinned revision are "
+                "public and non-gated."
+            ),
+        ],
+    },
+    {
+        "code": "CPU_RAM_OOM",
+        "category": "system_memory",
+        "summary": (
+            "Container ran out of host CPU RAM (MemoryError or Linux OOM killer)."
+        ),
+        "retryable_after_fix": True,
+        "early_fatal": True,
+        "patterns": [
+            re.compile(r"\bMemoryError\b"),
+            re.compile(r"Cannot allocate memory", re.IGNORECASE),
+            re.compile(r"exit code 137|SIGKILL|Killed\s*$"),
+        ],
+        "suggestions": [
+            (
+                "Stream large datasets (`datasets.load_dataset(..., "
+                "streaming=True)`) instead of loading all into RAM."
+            ),
+            (
+                "Lower DataLoader num_workers (e.g., 0 or 2) and free unused "
+                "objects with `gc.collect()`."
+            ),
+        ],
+    },
+    {
+        "code": "TIMEOUT_OR_CANCELLED",
+        "category": "timeout",
+        "summary": "Kernel execution timed out or was cancelled before completion.",
+        "retryable_after_fix": True,
+        "early_fatal": False,
+        "patterns": [
+            re.compile(r"Execution timed out|killed due to timeout", re.IGNORECASE),
+            re.compile(r"\bTimeoutError\b"),
+        ],
+        "suggestions": [
+            (
+                "Run a short SMOKE_MODE=True pass and use "
+                "`preflight --from-smoke <receipt>` to auto-compute a buffered "
+                "--timeout."
+            ),
+            (
+                "Increase --timeout (up to 43200s / 12h) while keeping "
+                "remaining GPU quota >= 2.0h reserve."
+            ),
+        ],
+    },
+]
 PLACEHOLDER_USERNAMES = {
     "",
     "<your-kaggle-username>",
@@ -1937,6 +2215,147 @@ def _evaluate_smoke_promotion(
     return promotion, recommended_timeout, reasons
 
 
+def _build_monitoring_schedule(
+    timeout_sec: int, estimated_sec: float | None = None
+) -> dict[str, Any]:
+    """Compute backoff timer checkpoints (early 3-5m gate + ETA) for Step D."""
+    target_sec = (
+        min(timeout_sec, max(60, int(math.ceil(estimated_sec))))
+        if estimated_sec is not None and estimated_sec > 0
+        else timeout_sec
+    )
+    if target_sec <= 240:
+        early_sec = max(60, min(EARLY_CHECK_MIN_SEC, target_sec // 2))
+    elif target_sec <= 900:
+        early_sec = EARLY_CHECK_MIN_SEC
+    else:
+        early_sec = EARLY_CHECK_LONG_SEC
+
+    checkpoints: list[int] = [early_sec]
+    if target_sec >= 3600:
+        mid_sec = min(1800, target_sec // 2)
+        if mid_sec > early_sec and mid_sec < target_sec:
+            checkpoints.append(mid_sec)
+    if target_sec > checkpoints[-1]:
+        checkpoints.append(target_sec)
+
+    return {
+        "strategy": "early-gate-backoff",
+        "early_check_sec": early_sec,
+        "checkpoints_sec": checkpoints,
+        "followup_backoff_sec": FOLLOWUP_BACKOFF_SEC,
+        "on_error_command": "diagnose <slug> --json",
+    }
+
+
+def _classify_kaggle_logs(
+    log_text: str,
+    status_state: str,
+    tail_lines: int = DEFAULT_DIAGNOSE_TAIL_LINES,
+) -> dict[str, Any]:
+    """Classify Kaggle kernel logs into structured error codes and fix hints."""
+    lines = log_text.splitlines()
+    findings: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    for rule in DIAGNOSE_RULES:
+        matched_lines: list[str] = []
+        for idx, line in enumerate(lines, start=1):
+            if any(pat.search(line) for pat in rule["patterns"]):
+                matched_lines.append(f"L{idx}: {line.strip()[:220]}")
+                if len(matched_lines) >= 5:
+                    break
+        if not matched_lines:
+            continue
+        item = {
+            "code": rule["code"],
+            "category": rule["category"],
+            "summary": rule["summary"],
+            "retryable_after_fix": rule["retryable_after_fix"],
+            "evidence": matched_lines,
+            "suggestions": list(rule["suggestions"]),
+        }
+        if status_state == "COMPLETE" or (
+            status_state in {"RUNNING", "QUEUED"} and not rule["early_fatal"]
+        ):
+            warnings.append(item)
+        else:
+            findings.append(item)
+
+    if status_state == "CANCELLED" and not findings:
+        timeout_rule = next(
+            r for r in DIAGNOSE_RULES if r["code"] == "TIMEOUT_OR_CANCELLED"
+        )
+        findings.append(
+            {
+                "code": timeout_rule["code"],
+                "category": timeout_rule["category"],
+                "summary": timeout_rule["summary"],
+                "retryable_after_fix": timeout_rule["retryable_after_fix"],
+                "evidence": [f"Kernel status reported state={status_state}"],
+                "suggestions": list(timeout_rule["suggestions"]),
+            }
+        )
+
+    if findings:
+        primary = findings[0]
+        return {
+            "ok": False,
+            "primary_code": primary["code"],
+            "summary": primary["summary"],
+            "retryable_after_fix": primary["retryable_after_fix"],
+            "findings": findings,
+            "warnings": warnings,
+            "total_log_lines": len(lines),
+            "tail_excerpt": [],
+        }
+
+    if status_state == "COMPLETE":
+        return {
+            "ok": True,
+            "primary_code": "OK",
+            "summary": "Kernel completed without fatal errors.",
+            "retryable_after_fix": False,
+            "findings": [],
+            "warnings": warnings,
+            "total_log_lines": len(lines),
+            "tail_excerpt": [],
+        }
+
+    if status_state in {"RUNNING", "QUEUED"}:
+        return {
+            "ok": True,
+            "primary_code": "IN_PROGRESS",
+            "summary": (
+                f"Kernel is currently {status_state} with no early fatal "
+                "errors detected."
+            ),
+            "retryable_after_fix": False,
+            "findings": [],
+            "warnings": warnings,
+            "total_log_lines": len(lines),
+            "tail_excerpt": [],
+        }
+
+    trimmed = list(lines)
+    while trimmed and not trimmed[-1].strip():
+        trimmed.pop()
+    excerpt = trimmed[-tail_lines:] if tail_lines > 0 else trimmed
+    return {
+        "ok": False,
+        "primary_code": "UNKNOWN_ERROR",
+        "summary": (
+            f"Kernel ended in state={status_state} without matching a known "
+            "diagnostic signature; inspect tail_excerpt."
+        ),
+        "retryable_after_fix": False,
+        "findings": [],
+        "warnings": warnings,
+        "total_log_lines": len(lines),
+        "tail_excerpt": excerpt,
+    }
+
+
 def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     """Run host check, validate, timeout-aware quota check, and dry-run in one call."""
     blocked_reasons: list[str] = []
@@ -2096,6 +2515,19 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     ok = len(blocked_reasons) == 0
     if promotion_block is not None:
         promotion_block["ready_to_promote"] = ok
+    est_for_schedule = (
+        promotion_block.get("estimated_full_sec")
+        if promotion_block is not None
+        else None
+    )
+    monitoring_schedule = _build_monitoring_schedule(
+        effective_timeout,
+        estimated_sec=(
+            float(est_for_schedule)
+            if isinstance(est_for_schedule, (int, float))
+            else None
+        ),
+    )
     report: dict[str, Any] = {
         "ok": ok,
         "blocked_reasons": blocked_reasons,
@@ -2106,6 +2538,7 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "target": target_block,
         "quota": quota_block,
         "promotion": promotion_block,
+        "monitoring_schedule": monitoring_schedule,
         "sources": sources,
         "artifacts": artifacts_block,
         "dry_run_command": dry_run_command,
@@ -2140,6 +2573,11 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             )
         if dry_run_command:
             print(f"  Dry-run: {dry_run_command}")
+        print(
+            "  Monitor: early check at "
+            f"{monitoring_schedule['early_check_sec']}s -> backoff "
+            f"{monitoring_schedule['checkpoints_sec']}s"
+        )
         for w in warnings:
             print(f"  [WARN]   {w}", file=sys.stderr)
         for reason in blocked_reasons:
@@ -2442,10 +2880,15 @@ def cmd_push(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         legacy=False,
         repro=repro,
     )
+    sched = _build_monitoring_schedule(args.timeout)
     print(f"[MANIFEST] Wrote {manifest_path}")
     print(f"[INDEXED]  Collection 'antigravity-{project}' -> {cfg['index_file']}")
     print(f"[URL]      https://www.kaggle.com/code/{cfg['username']}/{slug}")
     print(f"[COLL]     Pin in Kaggle Web UI: {coll['kaggle_search_url']}")
+    print(
+        f"[CHECK]    Early gate: {sched['early_check_sec']}s -> "
+        f"backoff {sched['checkpoints_sec']}s | on error: diagnose {slug} --json"
+    )
     return EXIT_OK
 
 
@@ -2571,6 +3014,95 @@ def cmd_logs(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         print(f"... ({omitted} earlier lines omitted; showing last {args.tail}) ...")
         lines = lines[-args.tail :]
     print("\n".join(lines))
+    return EXIT_OK
+
+
+def cmd_diagnose(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    """Classify Kaggle kernel logs into structured error codes and fix suggestions."""
+    username = _require_username(cfg)
+    ref, slug = normalize_read_slug(args.slug, username)
+
+    status_res = run_kaggle(cfg, ["kernels", "status", ref], capture=True)
+    if status_res.returncode != 0:
+        detail = (status_res.stderr or status_res.stdout).strip()
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "id": ref,
+                        "slug": slug,
+                        "state": "UNKNOWN",
+                        "ok": False,
+                        "primary_code": "CLI_ERROR",
+                        "summary": f"Failed to fetch kernel status: {detail}",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"[ERROR] Failed to fetch kernel status: {detail}", file=sys.stderr)
+        return EXIT_ERR
+
+    parsed_status = _parse_kernel_status(status_res.stdout or status_res.stderr)
+    state = parsed_status["state"]
+
+    logs_res = run_kaggle(cfg, ["kernels", "logs", ref], capture=True)
+    if logs_res.returncode != 0:
+        detail = (logs_res.stderr or logs_res.stdout).strip()
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "id": ref,
+                        "slug": slug,
+                        "state": state,
+                        "ok": False,
+                        "primary_code": "CLI_ERROR",
+                        "summary": f"Failed to fetch kernel logs: {detail}",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"[ERROR] Failed to fetch kernel logs: {detail}", file=sys.stderr)
+        return EXIT_ERR
+
+    diag = _classify_kaggle_logs(
+        logs_res.stdout, status_state=state, tail_lines=args.tail
+    )
+    payload: dict[str, Any] = {
+        "id": ref,
+        "slug": slug,
+        "state": state,
+        **diag,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"[DIAGNOSE] {slug} | state={state} | code={diag['primary_code']} "
+            f"| lines={diag['total_log_lines']}"
+        )
+        print(f"  Summary: {diag['summary']}")
+        for finding in diag["findings"]:
+            print(f"  Finding: [{finding['code']}] ({finding['category']})")
+            for ev in finding["evidence"][:3]:
+                print(f"    - {ev}")
+            print("  Suggested fixes:")
+            for fix in finding["suggestions"]:
+                print(f"    * {fix}")
+        if diag["tail_excerpt"]:
+            print(f"  Tail excerpt (last {len(diag['tail_excerpt'])} lines):")
+            for line in diag["tail_excerpt"]:
+                print(f"    {line}")
+        if diag["warnings"]:
+            warn_codes = ", ".join(w["code"] for w in diag["warnings"])
+            print(f"  Non-fatal warnings observed: {warn_codes}")
+
+    if not diag["ok"] or state in {"ERROR", "CANCELLED"}:
+        return EXIT_KERNEL_FAILED
+    if state == "UNKNOWN":
+        return EXIT_ERR
     return EXIT_OK
 
 
@@ -3000,6 +3532,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--tail", type=int, default=120, help="Show last N lines (0 = all)."
     )
 
+    p_dg = sub.add_parser(
+        "diagnose",
+        help=(
+            "Classify Kaggle kernel logs into structured error codes "
+            "(CUDA_OOM, SM75_DTYPE_UNSUPPORTED, DISK_LIMIT_20GB, DEP_CONFLICT, ...) "
+            "with fix suggestions."
+        ),
+    )
+    p_dg.add_argument("slug")
+    p_dg.add_argument(
+        "--tail",
+        type=int,
+        default=DEFAULT_DIAGNOSE_TAIL_LINES,
+        help="Tail lines to include on UNKNOWN_ERROR (default 25).",
+    )
+    p_dg.add_argument("--json", action="store_true")
+
     p_o = sub.add_parser(
         "output", help="Download outputs of an Antigravity Kaggle kernel."
     )
@@ -3074,6 +3623,7 @@ def main() -> int:
         "status": cmd_status,
         "files": cmd_files,
         "logs": cmd_logs,
+        "diagnose": cmd_diagnose,
         "output": cmd_output,
         "dataset-init": cmd_dataset_init,
         "dataset-create": cmd_dataset_create,

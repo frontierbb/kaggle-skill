@@ -9,10 +9,15 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-from kaggle_t4_worker import guard as kaggle_guard  # noqa: E402 - repo root injected
+from kaggle_guard import cli as kg_cli  # noqa: E402 - src/ injected before import
+from kaggle_guard import config as kg_config  # noqa: E402 - src/ injected
+from kaggle_guard.backends import cli_adapter  # noqa: E402 - src/ injected
+from kaggle_guard.commands import doctor as kg_doctor  # noqa: E402 - src/ injected
+from kaggle_guard.commands import kernel as kg_kernel  # noqa: E402 - src/ injected
 
 FAKE_TOKEN = "KGAT_FAKE_TEST_TOKEN_0123456789abcdef"
 
@@ -111,6 +116,7 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     token_file = tmp_path / "access_token"
     token_file.write_text(FAKE_TOKEN, encoding="utf-8")
     index_file = tmp_path / "antigravity_collections.yaml"
+    state_db = tmp_path / "antigravity_state.db"
     env_file = tmp_path / ".env"
     env_file.write_text(
         "\n".join(
@@ -119,6 +125,7 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
                 f"KAGGLE_ACCESS_TOKEN_FILE={token_file}",
                 "KAGGLE_GPU_RESERVE_HOURS=2.0",
                 f"KAGGLE_COLLECTIONS_INDEX={index_file}",
+                f"KAGGLE_STATE_DB={state_db}",
                 f"KAGGLE_GUARD_VENV={tmp_path / 'fake-venv'}",
             ]
         )
@@ -150,9 +157,9 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setenv("FAKE_KAGGLE_STATE", str(state_file))
     monkeypatch.setenv("FAKE_KAGGLE_LOG", str(log_file))
-    monkeypatch.setattr(kaggle_guard, "ENV_FILE", env_file)
-    monkeypatch.setattr(kaggle_guard, "USER_ENV_FILE", tmp_path / "missing.env")
-    monkeypatch.setattr(kaggle_guard, "_resolve_kaggle_exe", lambda cfg: str(shim))
+    monkeypatch.setattr(kg_config, "ENV_FILE", env_file)
+    monkeypatch.setattr(kg_config, "USER_ENV_FILE", tmp_path / "missing.env")
+    monkeypatch.setattr(cli_adapter, "resolve_kaggle_exe", lambda cfg: str(shim))
 
     def set_state(**kwargs: Any) -> None:
         state.update(kwargs)
@@ -168,16 +175,19 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         ]
 
     def run_cli(argv: list[str]) -> int:
-        monkeypatch.setattr(sys, "argv", ["kaggle_guard.py", *argv])
-        return kaggle_guard.main()
+        return kg_cli.main(argv)
 
     return {
         "root": tmp_path,
         "token": FAKE_TOKEN,
         "env_file": env_file,
         "index_file": index_file,
+        "state_db": state_db,
         "set_state": set_state,
         "read_calls": read_calls,
         "run_cli": run_cli,
-        "guard": kaggle_guard,
+        "config": kg_config,
+        "doctor": kg_doctor,
+        "kernel": kg_kernel,
+        "cli_adapter": cli_adapter,
     }

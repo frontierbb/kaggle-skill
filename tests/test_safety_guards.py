@@ -181,15 +181,15 @@ def test_env_cannot_lower_or_break_reserve_floor(
     fake_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, bad_val: str
 ) -> None:
     monkeypatch.setenv("KAGGLE_GPU_RESERVE_HOURS", bad_val)
-    with pytest.raises(fake_env["guard"].GuardBlocked):
-        fake_env["guard"].load_config()
+    with pytest.raises(fake_env["config"].GuardBlocked):
+        fake_env["config"].load_config()
 
 
 def test_env_can_raise_reserve_above_floor(
     fake_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("KAGGLE_GPU_RESERVE_HOURS", "5.0")
-    cfg = fake_env["guard"].load_config()
+    cfg = fake_env["config"].load_config()
     assert cfg["reserve_hours"] == 5.0
 
 
@@ -301,8 +301,8 @@ def test_token_is_masked_in_stdout_and_stderr(
     fake_env: dict[str, Any], capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake_env["set_state"](echo_token_stdout=True, echo_token_stderr=True)
-    res = fake_env["guard"].run_kaggle(
-        fake_env["guard"].load_config(), ["quota"], capture=False
+    res = fake_env["cli_adapter"].run_kaggle_cli(
+        fake_env["config"].load_config(), ["quota"], capture=False
     )
     captured = capsys.readouterr()
     assert fake_env["token"] not in captured.out

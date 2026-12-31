@@ -84,9 +84,9 @@ def test_validate_and_preflight_warn_on_single_gpu_script_with_dual_t4(
     venv_py = fake_env["root"] / "fake-venv" / "Scripts" / "python.exe"
     venv_py.parent.mkdir(parents=True, exist_ok=True)
     venv_py.write_text("", encoding="utf-8")
-    guard = fake_env["guard"]
-    monkeypatch.setattr(guard, "_detect_local_gpus", lambda: [])
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 16.0)
+    doctor = fake_env["doctor"]
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
     monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(fake_env["root"] / "hp_warn.json"))
 
     prc = fake_env["run_cli"](
@@ -308,9 +308,9 @@ def test_dual_t4_template_find_resume_checkpoint_picks_latest_step(
 ) -> None:
     tpl_path = (
         Path(__file__).resolve().parents[1]
-        / "skills"
-        / "kaggle-t4-worker"
-        / "assets"
+        / "src"
+        / "kaggle_guard"
+        / "templates"
         / "job_gpu_dual_t4_ddp.py"
     )
     spec = importlib.util.spec_from_file_location("job_gpu_dual_t4_ddp", tpl_path)

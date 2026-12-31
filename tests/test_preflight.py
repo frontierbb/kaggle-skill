@@ -19,9 +19,9 @@ def test_preflight_happy_path_and_profile_caching(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _make_ready_venv(fake_env)
-    guard = fake_env["guard"]
-    monkeypatch.setattr(guard, "_detect_local_gpus", lambda: [])
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 16.0)
+    doctor = fake_env["doctor"]
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
     profile_path = fake_env["root"] / "host_profile.json"
     monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(profile_path))
 
@@ -111,9 +111,9 @@ def test_preflight_blocks_on_quota_and_returns_structured_json(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _make_ready_venv(fake_env)
-    guard = fake_env["guard"]
-    monkeypatch.setattr(guard, "_detect_local_gpus", lambda: [])
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 16.0)
+    doctor = fake_env["doctor"]
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
     monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(fake_env["root"] / "hp.json"))
 
     job_dir = fake_env["root"] / "job_pf_block"
@@ -156,9 +156,9 @@ def test_preflight_cpu_only_skips_gpu_quota(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _make_ready_venv(fake_env)
-    guard = fake_env["guard"]
-    monkeypatch.setattr(guard, "_detect_local_gpus", lambda: [])
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 16.0)
+    doctor = fake_env["doctor"]
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
     monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(fake_env["root"] / "hp_cpu.json"))
 
     job_dir = Path(fake_env["root"]) / "job_pf_cpu"
@@ -206,9 +206,9 @@ def test_preflight_from_smoke_passes_gates_and_auto_computes_timeout(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _make_ready_venv(fake_env)
-    guard = fake_env["guard"]
-    monkeypatch.setattr(guard, "_detect_local_gpus", lambda: [])
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 16.0)
+    doctor = fake_env["doctor"]
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
     monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(fake_env["root"] / "hp_smk.json"))
 
     job_dir = fake_env["root"] / "job_promo"
@@ -294,9 +294,9 @@ def test_preflight_from_smoke_blocks_on_breached_gates(
     expected_substr: str,
 ) -> None:
     _make_ready_venv(fake_env)
-    guard = fake_env["guard"]
-    monkeypatch.setattr(guard, "_detect_local_gpus", lambda: [])
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 16.0)
+    doctor = fake_env["doctor"]
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
     monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(fake_env["root"] / "hp_blk.json"))
 
     job_dir = fake_env["root"] / "job_promo_blk"

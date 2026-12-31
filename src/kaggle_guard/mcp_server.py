@@ -1,8 +1,7 @@
-"""Thin Model Context Protocol (MCP) stdio server wrapping `kaggle_t4_worker.guard`.
+"""Thin Model Context Protocol (MCP) stdio server wrapping `kaggle_guard` commands.
 
 Uses only Python's standard library (JSON-RPC 2.0 over stdio) so it requires zero
-additional runtime dependencies and works across Antigravity, Gemini CLI, Claude Code,
-and Cursor via `uvx --from ... kaggle-guard-mcp` or `kaggle-guard-mcp`.
+extra runtime dependencies and runs cleanly via `uvx --from ... kaggle-guard-mcp`.
 """
 
 from __future__ import annotations
@@ -14,11 +13,32 @@ import json
 import sys
 from typing import Any
 
-from kaggle_t4_worker import __version__, guard
+from kaggle_guard import __version__
+from kaggle_guard.commands.doctor import cmd_doctor
+from kaggle_guard.commands.kernel import (
+    cmd_diagnose,
+    cmd_output,
+    cmd_preflight,
+    cmd_push,
+    cmd_status,
+)
+from kaggle_guard.commands.quota import cmd_quota
+from kaggle_guard.config import (
+    DEFAULT_DIAGNOSE_TAIL_LINES,
+    DEFAULT_FULL_TIMEOUT_BUFFER,
+    DEFAULT_MIN_FULL_TIMEOUT_SEC,
+    DEFAULT_PROFILE_MAX_AGE_HOURS,
+    DEFAULT_SMOKE_MAX_VRAM_PCT,
+    EXIT_BLOCKED,
+    EXIT_ERR,
+    EXIT_OK,
+    GuardBlocked,
+    load_config,
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {
-    "name": "kaggle-t4-worker",
+    "name": "kaggle-guard",
     "version": __version__,
 }
 
@@ -65,27 +85,15 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             "type": "object",
             "required": ["project", "dir"],
             "properties": {
-                "project": {
-                    "type": "string",
-                    "description": "Explicit lowercase project name (never workspace).",
-                },
-                "dir": {
-                    "type": "string",
-                    "description": "Path to job directory with kernel-metadata.json.",
-                },
+                "project": {"type": "string"},
+                "dir": {"type": "string"},
                 "timeout": {
                     "type": "integer",
                     "minimum": 60,
                     "maximum": 43200,
                     "default": 1200,
                 },
-                "from_smoke": {
-                    "type": "string",
-                    "description": (
-                        "Optional path to smoke _run_result.json for 2-phase "
-                        "telemetry promotion gates."
-                    ),
-                },
+                "from_smoke": {"type": "string"},
                 "max_vram_pct": {"type": "number", "default": 85.0},
                 "timeout_buffer": {"type": "number", "default": 1.35},
                 "min_full_timeout": {"type": "integer", "default": 300},
@@ -131,14 +139,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "no_run": {"type": "boolean", "default": False},
                 "allow_below_reserve": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
-                "user_approved": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": (
-                        "Must be true after presenting preflight block and "
-                        "receiving explicit user approval (ignored when dry_run=true)."
-                    ),
-                },
+                "user_approved": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
@@ -153,10 +154,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             "type": "object",
             "required": ["slug"],
             "properties": {
-                "slug": {
-                    "type": "string",
-                    "description": "antigravity-* kernel slug or <user>/<slug>.",
-                },
+                "slug": {"type": "string"},
                 "with_quota": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
@@ -202,21 +200,20 @@ TOOLS_SPEC: list[dict[str, Any]] = [
 def _invoke_guard_handler(
     handler: Any, ns: argparse.Namespace
 ) -> tuple[int, dict[str, Any]]:
-    """Run a `kaggle_t4_worker.guard` command handler with captured stdio."""
     buf_out = io.StringIO()
     buf_err = io.StringIO()
-    cfg = guard.load_config()
+    cfg = load_config()
     with (
         contextlib.redirect_stdout(buf_out),
         contextlib.redirect_stderr(buf_err),
     ):
         try:
             rc = int(handler(ns, cfg))
-        except guard.GuardBlocked as exc:
-            rc = guard.EXIT_BLOCKED
+        except GuardBlocked as exc:
+            rc = EXIT_BLOCKED
             buf_err.write(f"[BLOCKED] {exc}\n")
         except Exception as exc:
-            rc = guard.EXIT_ERR
+            rc = EXIT_ERR
             buf_err.write(f"[ERROR] {exc}\n")
 
     stdout_text = buf_out.getvalue().strip()
@@ -228,10 +225,7 @@ def _invoke_guard_handler(
         except json.JSONDecodeError:
             parsed = None
 
-    result: dict[str, Any] = {
-        "exit_code": rc,
-        "ok": rc == guard.EXIT_OK,
-    }
+    result: dict[str, Any] = {"exit_code": rc, "ok": rc == EXIT_OK}
     if parsed is not None:
         result["data"] = parsed
     elif stdout_text:
@@ -241,30 +235,34 @@ def _invoke_guard_handler(
     return rc, result
 
 
+def _error_tool_result(message: str) -> dict[str, Any]:
+    return {
+        "isError": True,
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {"exit_code": EXIT_BLOCKED, "ok": False, "error": message},
+                    indent=2,
+                ),
+            }
+        ],
+    }
+
+
 def call_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    """Validate MCP tool arguments and dispatch to the shared guard core."""
+    """Validate MCP tool arguments and dispatch to the shared `kaggle_guard` core."""
     if not isinstance(arguments, dict):
-        return {
-            "isError": True,
-            "content": [
-                {
-                    "type": "text",
-                    "text": json.dumps(
-                        {"ok": False, "error": "Tool arguments must be a JSON object."}
-                    ),
-                }
-            ],
-        }
+        return _error_tool_result("Tool arguments must be a JSON object.")
 
     if name == "kaggle_doctor":
         ns = argparse.Namespace(
-            json=True,
-            no_save=bool(arguments.get("no_save", False)),
+            json=True, no_save=bool(arguments.get("no_save", False))
         )
-        rc, payload = _invoke_guard_handler(guard.cmd_doctor, ns)
+        rc, payload = _invoke_guard_handler(cmd_doctor, ns)
     elif name == "kaggle_quota":
         ns = argparse.Namespace(json=True)
-        rc, payload = _invoke_guard_handler(guard.cmd_quota, ns)
+        rc, payload = _invoke_guard_handler(cmd_quota, ns)
     elif name == "kaggle_preflight":
         if not arguments.get("project") or not arguments.get("dir"):
             return _error_tool_result("kaggle_preflight requires 'project' and 'dir'.")
@@ -276,21 +274,21 @@ def call_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             no_run=bool(arguments.get("no_run", False)),
             allow_below_reserve=bool(arguments.get("allow_below_reserve", False)),
             refresh_host=bool(arguments.get("refresh_host", False)),
-            max_profile_age_hours=guard.DEFAULT_PROFILE_MAX_AGE_HOURS,
+            max_profile_age_hours=DEFAULT_PROFILE_MAX_AGE_HOURS,
             from_smoke=arguments.get("from_smoke"),
             max_vram_pct=float(
-                arguments.get("max_vram_pct", guard.DEFAULT_SMOKE_MAX_VRAM_PCT)
+                arguments.get("max_vram_pct", DEFAULT_SMOKE_MAX_VRAM_PCT)
             ),
             timeout_buffer=float(
-                arguments.get("timeout_buffer", guard.DEFAULT_FULL_TIMEOUT_BUFFER)
+                arguments.get("timeout_buffer", DEFAULT_FULL_TIMEOUT_BUFFER)
             ),
             min_full_timeout=int(
-                arguments.get("min_full_timeout", guard.DEFAULT_MIN_FULL_TIMEOUT_SEC)
+                arguments.get("min_full_timeout", DEFAULT_MIN_FULL_TIMEOUT_SEC)
             ),
             source=list(arguments.get("sources") or []),
             json=True,
         )
-        rc, payload = _invoke_guard_handler(guard.cmd_preflight, ns)
+        rc, payload = _invoke_guard_handler(cmd_preflight, ns)
     elif name == "kaggle_push":
         if not arguments.get("project") or not arguments.get("dir"):
             return _error_tool_result("kaggle_push requires 'project' and 'dir'.")
@@ -313,7 +311,7 @@ def call_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             allow_below_reserve=bool(arguments.get("allow_below_reserve", False)),
             dry_run=dry_run,
         )
-        rc, payload = _invoke_guard_handler(guard.cmd_push, ns)
+        rc, payload = _invoke_guard_handler(cmd_push, ns)
     elif name == "kaggle_status":
         if not arguments.get("slug"):
             return _error_tool_result("kaggle_status requires 'slug'.")
@@ -322,16 +320,16 @@ def call_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             with_quota=bool(arguments.get("with_quota", False)),
             json=True,
         )
-        rc, payload = _invoke_guard_handler(guard.cmd_status, ns)
+        rc, payload = _invoke_guard_handler(cmd_status, ns)
     elif name == "kaggle_diagnose":
         if not arguments.get("slug"):
             return _error_tool_result("kaggle_diagnose requires 'slug'.")
         ns = argparse.Namespace(
             slug=str(arguments["slug"]),
-            tail=int(arguments.get("tail", guard.DEFAULT_DIAGNOSE_TAIL_LINES)),
+            tail=int(arguments.get("tail", DEFAULT_DIAGNOSE_TAIL_LINES)),
             json=True,
         )
-        rc, payload = _invoke_guard_handler(guard.cmd_diagnose, ns)
+        rc, payload = _invoke_guard_handler(cmd_diagnose, ns)
     elif name == "kaggle_output":
         if not arguments.get("slug") or not arguments.get("out_dir"):
             return _error_tool_result("kaggle_output requires 'slug' and 'out_dir'.")
@@ -340,32 +338,13 @@ def call_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             out=str(arguments["out_dir"]),
             allow_failed=bool(arguments.get("allow_failed", False)),
         )
-        rc, payload = _invoke_guard_handler(guard.cmd_output, ns)
+        rc, payload = _invoke_guard_handler(cmd_output, ns)
     else:
         return _error_tool_result(f"Unknown MCP tool: {name!r}")
 
     return {
-        "isError": rc != guard.EXIT_OK,
+        "isError": rc != EXIT_OK,
         "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
-    }
-
-
-def _error_tool_result(message: str) -> dict[str, Any]:
-    return {
-        "isError": True,
-        "content": [
-            {
-                "type": "text",
-                "text": json.dumps(
-                    {
-                        "exit_code": guard.EXIT_BLOCKED,
-                        "ok": False,
-                        "error": message,
-                    },
-                    indent=2,
-                ),
-            }
-        ],
     }
 
 
@@ -375,7 +354,6 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     req_id = msg.get("id")
     params = msg.get("params") or {}
 
-    # Notifications have no `id` and must not receive a response.
     if req_id is None:
         return None
 

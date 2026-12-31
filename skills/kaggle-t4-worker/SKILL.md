@@ -118,6 +118,7 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 
 | Command | Purpose |
 | :--- | :--- |
+| `setup [--username U] [--reserve-hours 2.0]` | Cross-platform setup writing non-secret `~/.kaggle/antigravity.env` and ACL/chmod-600 locked `~/.kaggle/access_token`. |
 | `doctor [--json] [--no-save]` | Inspect local OS/CPU/RAM/GPU/Python & setup readiness; save host-to-Kaggle compatibility profile. |
 | `preflight --project P --dir D [--timeout S] [--from-smoke R] [--max-vram-pct 85] [--timeout-buffer 1.35] [--cpu-only] [--no-run] [--allow-below-reserve] [--refresh-host] [--json]` | Single-command preflight: refresh stale host profile, validate dir, evaluate optional 2-phase smoke telemetry gates (`peak_vram_pct < 85%`, auto `--timeout`), check quota vs `2.0h`, and emit dry-run approval JSON. |
 | `quota [--json]` | Weekly GPU/TPU quota vs `2.0h` minimum reserve buffer. |
@@ -140,5 +141,5 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 ---
 
 ## 3. Supporting Files
-- Templates: `assets/job_gpu_t4.py`, `assets/job_gpu_dual_t4_ddp.py` (2× T4 DDP / `device_map="balanced"` + checkpoint resume), `assets/job_cpu.py`
+- Templates (packaged inside wheel via `importlib.resources`): `src/kaggle_guard/templates/` (`job_gpu_t4.py`, `job_gpu_dual_t4_ddp.py`, `job_cpu.py`)
 - Kernel writing, Dual T4 `sm_75`, host compatibility, receipt schema, and multi-file packaging guide: [references/kernel_conventions.md](references/kernel_conventions.md)

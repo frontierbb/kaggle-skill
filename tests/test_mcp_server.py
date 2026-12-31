@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from kaggle_t4_worker import mcp_server
+from kaggle_guard import mcp_server
 
 
 def _decode_tool_result(resp: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -30,7 +30,7 @@ def test_mcp_lifecycle_and_tools_list() -> None:
         }
     )
     assert init_resp is not None
-    assert init_resp["result"]["serverInfo"]["name"] == "kaggle-t4-worker"
+    assert init_resp["result"]["serverInfo"]["name"] == "kaggle-guard"
     assert init_resp["result"]["protocolVersion"] == "2024-11-05"
 
     # Notification must produce no response
@@ -75,9 +75,9 @@ def test_mcp_preflight_push_guard_status_diagnose_output(
     venv_py = fake_env["root"] / "fake-venv" / "Scripts" / "python.exe"
     venv_py.parent.mkdir(parents=True, exist_ok=True)
     venv_py.write_text("", encoding="utf-8")
-    guard = fake_env["guard"]
-    monkeypatch.setattr(guard, "_detect_local_gpus", lambda: [])
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 16.0)
+    doctor = fake_env["doctor"]
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
     monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(fake_env["root"] / "hp_mcp.json"))
 
     job_dir = fake_env["root"] / "job_mcp"

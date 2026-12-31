@@ -11,10 +11,10 @@ def test_doctor_profiles_ampere_gpu_and_saves_profile(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    guard = fake_env["guard"]
+    doctor = fake_env["doctor"]
     monkeypatch.setattr(
-        guard,
-        "_detect_local_gpus",
+        doctor,
+        "detect_local_gpus",
         lambda: [
             {
                 "vendor": "nvidia",
@@ -25,7 +25,7 @@ def test_doctor_profiles_ampere_gpu_and_saves_profile(
             }
         ],
     )
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 16.0)
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
     profile_path = fake_env["root"] / "host_profile.json"
     monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(profile_path))
 
@@ -45,9 +45,9 @@ def test_doctor_profiles_cpu_only_machine(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    guard = fake_env["guard"]
-    monkeypatch.setattr(guard, "_detect_local_gpus", lambda: [])
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 8.0)
+    doctor = fake_env["doctor"]
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 8.0)
 
     rc = fake_env["run_cli"](["doctor", "--json", "--no-save"])
     assert rc == 0

@@ -201,17 +201,18 @@ def test_monitoring_schedule_backoff_checkpoints(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    guard = fake_env["guard"]
+    doctor = fake_env["doctor"]
+    kernel = fake_env["kernel"]
 
-    short_sched = guard._build_monitoring_schedule(timeout_sec=180)
+    short_sched = kernel.build_monitoring_schedule(timeout_sec=180)
     assert short_sched["early_check_sec"] == 90
     assert short_sched["checkpoints_sec"] == [90, 180]
 
-    med_sched = guard._build_monitoring_schedule(timeout_sec=600)
+    med_sched = kernel.build_monitoring_schedule(timeout_sec=600)
     assert med_sched["early_check_sec"] == 180
     assert med_sched["checkpoints_sec"] == [180, 600]
 
-    long_sched = guard._build_monitoring_schedule(timeout_sec=7200)
+    long_sched = kernel.build_monitoring_schedule(timeout_sec=7200)
     assert long_sched["early_check_sec"] == 240
     assert long_sched["checkpoints_sec"] == [240, 1800, 7200]
     assert long_sched["followup_backoff_sec"] == 300
@@ -220,8 +221,8 @@ def test_monitoring_schedule_backoff_checkpoints(
     venv_py = fake_env["root"] / "fake-venv" / "Scripts" / "python.exe"
     venv_py.parent.mkdir(parents=True, exist_ok=True)
     venv_py.write_text("", encoding="utf-8")
-    monkeypatch.setattr(guard, "_detect_local_gpus", lambda: [])
-    monkeypatch.setattr(guard, "_detect_ram_gb", lambda: 16.0)
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
     monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(fake_env["root"] / "hp_sched.json"))
 
     job_dir = fake_env["root"] / "job_sched"

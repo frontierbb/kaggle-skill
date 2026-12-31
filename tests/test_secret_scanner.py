@@ -44,7 +44,7 @@ def test_catches_secret_in_large_file_and_across_chunk_boundary(
     ds_dir = fake_env["root"] / "ds-large"
     _init_ds(fake_env, ds_dir)
     secret = fake_env["token"]
-    chunk = fake_env["guard"].SECRET_SCAN_CHUNK_BYTES
+    chunk = fake_env["config"].SECRET_SCAN_CHUNK_BYTES
     # Place the token straddling the exact 1 MiB boundary in a > 6 MiB file.
     prefix_len = chunk - 10
     big_file = ds_dir / "big.jsonl"

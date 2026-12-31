@@ -106,7 +106,7 @@ def test_bundle_is_deterministic_and_runs_locally(fake_env: dict[str, Any]) -> N
     receipt = json.loads((out_dir / "_run_result.json").read_text(encoding="utf-8"))
     assert receipt["status"] == "ok"
     assert receipt["outputs"][0]["path"] == "answer.json"
-    assert fake_env["guard"]._verify_run_receipt(out_dir, allow_failed=False) == 0
+    assert fake_env["kernel"].verify_run_receipt(out_dir, allow_failed=False) == 0
 
 
 def test_bundle_callable_entry_and_crash_receipt(fake_env: dict[str, Any]) -> None:
@@ -374,4 +374,4 @@ def test_bundle_overflow_guidance_and_versioned_dataset_staging(
     assert json.loads((out_dir / "answer.json").read_text(encoding="utf-8")) == {
         "answer": 41
     }
-    assert fake_env["guard"]._verify_run_receipt(out_dir, allow_failed=False) == 0
+    assert fake_env["kernel"].verify_run_receipt(out_dir, allow_failed=False) == 0

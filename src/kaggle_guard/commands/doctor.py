@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kaggle_guard.config import (
     ALLOWED_MACHINE_SHAPE,
@@ -265,13 +265,15 @@ def load_or_refresh_host_profile(
                 tzinfo=dt.UTC
             )
             age_h = (dt.datetime.now(dt.UTC) - detected).total_seconds() / 3600.0
-            if (
-                isinstance(cached, dict)
-                and isinstance(cached.get("setup"), dict)
-                and age_h <= max_age_hours
-                and cached["setup"].get("ready") is True
-            ):
-                return cached, False
+            if isinstance(cached, dict):
+                cached_dict = cast(dict[str, Any], cached)
+                setup_block = cached_dict.get("setup")
+                if (
+                    isinstance(setup_block, dict)
+                    and age_h <= max_age_hours
+                    and cast(dict[str, Any], setup_block).get("ready") is True
+                ):
+                    return cached_dict, False
         except (OSError, ValueError, KeyError, json.JSONDecodeError):
             pass
 

@@ -7,7 +7,7 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kaggle_guard.commands.doctor import load_or_refresh_host_profile
 from kaggle_guard.commands.quota import fetch_quota
@@ -90,22 +90,26 @@ def evaluate_smoke_promotion(
     if not isinstance(receipt, dict):
         reasons.append("Smoke receipt must be a JSON object.")
         return {"smoke_receipt": str(rp), "gates_passed": False}, None, reasons
+    receipt_map = cast(dict[str, Any], receipt)
 
-    if receipt.get("status") != "ok":
-        reasons.append(f"Smoke run did not succeed (status={receipt.get('status')!r}).")
+    if receipt_map.get("status") != "ok":
+        reasons.append(
+            f"Smoke run did not succeed (status={receipt_map.get('status')!r})."
+        )
 
-    telemetry = receipt.get("telemetry")
-    if not isinstance(telemetry, dict):
+    telemetry_raw = receipt_map.get("telemetry")
+    if not isinstance(telemetry_raw, dict):
         reasons.append("Smoke receipt is missing 'telemetry' block.")
         return (
             {
                 "smoke_receipt": str(rp),
-                "smoke_status": receipt.get("status"),
+                "smoke_status": receipt_map.get("status"),
                 "gates_passed": False,
             },
             None,
             reasons,
         )
+    telemetry = cast(dict[str, Any], telemetry_raw)
 
     peak_vram_pct = telemetry.get("peak_vram_pct")
     if not cpu_only:
@@ -137,9 +141,9 @@ def evaluate_smoke_promotion(
         else:
             recommended_timeout = rounded
 
-    promotion = {
+    promotion: dict[str, Any] = {
         "smoke_receipt": str(rp),
-        "smoke_status": receipt.get("status"),
+        "smoke_status": receipt_map.get("status"),
         "peak_vram_gb": telemetry.get("peak_vram_gb"),
         "total_vram_gb": telemetry.get("total_vram_gb"),
         "peak_vram_pct": peak_vram_pct,
@@ -183,7 +187,7 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         force_refresh=args.refresh_host,
         max_age_hours=args.max_profile_age_hours,
     )
-    setup_info = profile.get("setup") or {}
+    setup_info: dict[str, Any] = cast(dict[str, Any], profile.get("setup") or {})
     if not setup_info.get("ready", False):
         for act in setup_info.get("next_actions") or ["Plugin setup is incomplete."]:
             blocked_reasons.append(f"Setup incomplete: {act}")

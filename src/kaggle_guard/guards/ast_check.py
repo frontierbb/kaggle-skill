@@ -9,7 +9,7 @@ import json
 import re
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kaggle_guard.config import ALLOWED_MACHINE_SHAPE, GuardBlocked
 
@@ -93,14 +93,22 @@ def extract_searchable_code(code_path: Path) -> str:
             nb = json.loads(code_path.read_text(encoding="utf-8", errors="ignore"))
         except (OSError, json.JSONDecodeError):
             return ""
-        cells = nb.get("cells") if isinstance(nb, dict) else []
-        if not isinstance(cells, list):
+        cells_raw: Any = (
+            cast(dict[str, Any], nb).get("cells") if isinstance(nb, dict) else []
+        )
+        if not isinstance(cells_raw, list):
             return ""
         parts: list[str] = []
-        for cell in cells:
-            if isinstance(cell, dict) and cell.get("cell_type") == "code":
-                src = cell.get("source", "")
-                parts.append("".join(src) if isinstance(src, list) else str(src))
+        for raw_cell in cast(list[Any], cells_raw):
+            if isinstance(raw_cell, dict):
+                cell = cast(dict[str, Any], raw_cell)
+                if cell.get("cell_type") == "code":
+                    src: Any = cell.get("source", "")
+                    parts.append(
+                        "".join(str(line) for line in cast(list[Any], src))
+                        if isinstance(src, list)
+                        else str(src)
+                    )
         return "\n".join(parts)
 
     if suffix != ".py":

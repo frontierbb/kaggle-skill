@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import importlib
 import io
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kaggle_guard.backends.base import BackendError, parse_quota_output
 from kaggle_guard.config import GuardBlocked, read_active_token
@@ -38,14 +39,12 @@ class ApiBackend:
 
         os.environ["KAGGLE_API_TOKEN"] = tok
         try:
-            from kaggle.api.kaggle_api_extended import (  # type: ignore[import-untyped]
-                KaggleApi,
-            )
+            ext_mod: Any = importlib.import_module("kaggle.api.kaggle_api_extended")
         except ImportError as exc:
             raise BackendError(
                 "Kaggle Python SDK ('kaggle') is not installed in this environment."
             ) from exc
-        api = KaggleApi()
+        api: Any = ext_mod.KaggleApi()
         api.authenticate()
         self._cached_client = api
         return api, tok
@@ -113,19 +112,19 @@ class ApiBackend:
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(["ref", "title", "author", "lastRunTime"])
-        for item in items or []:
-            ref = getattr(item, "ref", "") or (
-                item.get("ref", "") if isinstance(item, dict) else ""
-            )
-            title = getattr(item, "title", "") or (
-                item.get("title", "") if isinstance(item, dict) else ""
-            )
-            author = getattr(item, "author", "") or (
-                item.get("author", "") if isinstance(item, dict) else ""
-            )
-            lrt = getattr(item, "lastRunTime", "") or (
-                item.get("lastRunTime", "") if isinstance(item, dict) else ""
-            )
+        for raw_item in cast(list[Any], items or []):
+            if isinstance(raw_item, dict):
+                item_map = cast(dict[str, Any], raw_item)
+                ref = str(item_map.get("ref", ""))
+                title = str(item_map.get("title", ""))
+                author = str(item_map.get("author", ""))
+                lrt = str(item_map.get("lastRunTime", ""))
+            else:
+                obj: object = raw_item
+                ref = str(getattr(obj, "ref", ""))
+                title = str(getattr(obj, "title", ""))
+                author = str(getattr(obj, "author", ""))
+                lrt = str(getattr(obj, "lastRunTime", ""))
             writer.writerow([ref, title, author, lrt])
         return BackendResult(returncode=0, stdout=buf.getvalue())
 
@@ -137,7 +136,8 @@ class ApiBackend:
         except Exception as exc:
             return BackendResult(returncode=1, stderr=redact_secret(str(exc), tok))
         if isinstance(res, dict):
-            status_val = res.get("status", "UNKNOWN")
+            res_map = cast(dict[str, Any], res)
+            status_val = res_map.get("status", "UNKNOWN")
             return BackendResult(
                 returncode=0,
                 stdout=f'{ref} has status "{status_val}"',

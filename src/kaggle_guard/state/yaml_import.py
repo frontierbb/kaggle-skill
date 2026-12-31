@@ -6,7 +6,7 @@ import datetime as dt
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 YAML_IMPORT_MARKER_VERSION = 1001
 
@@ -36,16 +36,19 @@ def maybe_import_legacy_yaml(
 
     if not isinstance(raw, dict):
         return 0
+    raw_map = cast(dict[str, Any], raw)
 
-    colls = raw.get("collections")
-    if not isinstance(colls, dict):
+    colls_raw = raw_map.get("collections")
+    if not isinstance(colls_raw, dict):
         return 0
+    colls = cast(dict[str, Any], colls_raw)
 
     imported = 0
     now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for cname, cinfo in colls.items():
-        if not isinstance(cinfo, dict):
+    for cname, cinfo_raw in colls.items():
+        if not isinstance(cinfo_raw, dict):
             continue
+        cinfo = cast(dict[str, Any], cinfo_raw)
         project = str(
             cinfo.get("project")
             or (
@@ -79,8 +82,11 @@ def maybe_import_legacy_yaml(
                 colls_url,
             ),
         )
-        for nb in cinfo.get("notebooks") or []:
-            if not isinstance(nb, dict) or not nb.get("slug"):
+        for nb_raw in cast(list[Any], cinfo.get("notebooks") or []):
+            if not isinstance(nb_raw, dict):
+                continue
+            nb = cast(dict[str, Any], nb_raw)
+            if not nb.get("slug"):
                 continue
             slug = str(nb["slug"])
             kid = str(nb.get("id") or (f"{username}/{slug}" if username else slug))
@@ -117,8 +123,11 @@ def maybe_import_legacy_yaml(
             )
             imported += 1
 
-        for ds in cinfo.get("datasets") or []:
-            if not isinstance(ds, dict) or not ds.get("slug"):
+        for ds_raw in cast(list[Any], cinfo.get("datasets") or []):
+            if not isinstance(ds_raw, dict):
+                continue
+            ds = cast(dict[str, Any], ds_raw)
+            if not ds.get("slug"):
                 continue
             slug = str(ds["slug"])
             did = str(ds.get("id") or (f"{username}/{slug}" if username else slug))

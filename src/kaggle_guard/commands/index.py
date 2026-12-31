@@ -7,7 +7,7 @@ import csv
 import io
 import json
 import sys
-from typing import Any
+from typing import Any, cast
 
 from kaggle_guard.backends import get_backend
 from kaggle_guard.config import EXIT_OK, GuardBlocked, require_username
@@ -34,16 +34,16 @@ def cmd_list(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         print("[INFO] No Antigravity kernels found.")
         return EXIT_OK
     rows = list(csv.DictReader(io.StringIO("\n".join(lines[start:]))))
-    kept = []
+    kept: list[dict[str, str]] = []
     for r in rows:
-        ref = r.get("ref", "")
+        ref = r.get("ref") or ""
         slug = ref.split("/", 1)[-1] if "/" in ref else ref
         if not slug.startswith("antigravity-"):
             continue
         if slug.startswith(prefix) or (
             args.include_legacy and slug.startswith("antigravity-workspace-")
         ):
-            kept.append(r)
+            kept.append({k: v or "" for k, v in r.items() if k is not None})
     if not kept:
         print(
             f"[INFO] No Kaggle kernels matching '{prefix}*' "
@@ -95,7 +95,9 @@ def cmd_index(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     data = get_repository(cfg).export_collections_dict(
         username=str(cfg.get("username", "")), project=proj
     )
-    colls = data.get("collections") or {}
+    colls: dict[str, dict[str, Any]] = cast(
+        dict[str, dict[str, Any]], data.get("collections") or {}
+    )
     if args.json:
         print(
             json.dumps(
@@ -114,8 +116,12 @@ def cmd_index(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         print("  (empty)")
         return EXIT_OK
     for cname, cinfo in colls.items():
-        nbs = cinfo.get("notebooks") or []
-        dss = cinfo.get("datasets") or []
+        nbs: list[dict[str, Any]] = cast(
+            list[dict[str, Any]], cinfo.get("notebooks") or []
+        )
+        dss: list[dict[str, Any]] = cast(
+            list[dict[str, Any]], cinfo.get("datasets") or []
+        )
         print(f"\n[{cname}] ({len(nbs)} notebook(s), {len(dss)} dataset(s))")
         print(f"  Search/Pin URL: {cinfo.get('kaggle_search_url')}")
         for nb in nbs:

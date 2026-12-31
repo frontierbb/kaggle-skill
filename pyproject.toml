@@ -8,7 +8,7 @@ version = "1.2.0"
 description = "Hard-enforced Kaggle Dual T4 CLI wrapper & MCP server with SQLite WAL state, host profiling, quota reserve, multi-file bundling, and structured diagnosis."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "kaggle==2.2.5",
     "six==1.17.0",
@@ -43,6 +43,7 @@ convention = "google"
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
+strict = ["src/kaggle_guard"]
 extraPaths = ["src"]
 include = ["src/kaggle_guard", "skills/kaggle-t4-worker/scripts", "tests"]
 exclude = ["src/kaggle_guard/templates", "skills/kaggle-t4-worker/assets"]

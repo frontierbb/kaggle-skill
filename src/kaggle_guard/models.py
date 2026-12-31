@@ -51,7 +51,7 @@ class RunRecord:
     machine_shape: str = "NvidiaTeslaT4"
     local_dir: str = ""
     purpose: str = ""
-    sources: list[str] = field(default_factory=list)
+    sources: list[str] = field(default_factory=list[str])
     legacy: bool = False
     last_updated_utc: str = ""
     code_sha256: str | None = None

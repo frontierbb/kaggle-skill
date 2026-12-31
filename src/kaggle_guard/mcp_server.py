@@ -11,7 +11,7 @@ import contextlib
 import io
 import json
 import sys
-from typing import Any
+from typing import Any, cast
 
 from kaggle_guard import __version__
 from kaggle_guard.commands.diagnose import cmd_diagnose
@@ -250,50 +250,49 @@ def _error_tool_result(message: str) -> dict[str, Any]:
     }
 
 
-def call_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+def call_mcp_tool(name: str, arguments: Any) -> dict[str, Any]:
     """Validate MCP tool arguments and dispatch to the shared `kaggle_guard` core."""
     if not isinstance(arguments, dict):
         return _error_tool_result("Tool arguments must be a JSON object.")
+    args_map = cast(dict[str, Any], arguments)
 
     if name == "kaggle_doctor":
-        ns = argparse.Namespace(
-            json=True, no_save=bool(arguments.get("no_save", False))
-        )
+        ns = argparse.Namespace(json=True, no_save=bool(args_map.get("no_save", False)))
         rc, payload = _invoke_guard_handler(cmd_doctor, ns)
     elif name == "kaggle_quota":
         ns = argparse.Namespace(json=True)
         rc, payload = _invoke_guard_handler(cmd_quota, ns)
     elif name == "kaggle_preflight":
-        if not arguments.get("project") or not arguments.get("dir"):
+        if not args_map.get("project") or not args_map.get("dir"):
             return _error_tool_result("kaggle_preflight requires 'project' and 'dir'.")
         ns = argparse.Namespace(
-            dir=str(arguments["dir"]),
-            project=str(arguments["project"]),
-            timeout=int(arguments.get("timeout", 1200)),
-            cpu_only=bool(arguments.get("cpu_only", False)),
-            no_run=bool(arguments.get("no_run", False)),
-            allow_below_reserve=bool(arguments.get("allow_below_reserve", False)),
-            refresh_host=bool(arguments.get("refresh_host", False)),
+            dir=str(args_map["dir"]),
+            project=str(args_map["project"]),
+            timeout=int(args_map.get("timeout", 1200)),
+            cpu_only=bool(args_map.get("cpu_only", False)),
+            no_run=bool(args_map.get("no_run", False)),
+            allow_below_reserve=bool(args_map.get("allow_below_reserve", False)),
+            refresh_host=bool(args_map.get("refresh_host", False)),
             max_profile_age_hours=DEFAULT_PROFILE_MAX_AGE_HOURS,
-            from_smoke=arguments.get("from_smoke"),
+            from_smoke=args_map.get("from_smoke"),
             max_vram_pct=float(
-                arguments.get("max_vram_pct", DEFAULT_SMOKE_MAX_VRAM_PCT)
+                args_map.get("max_vram_pct", DEFAULT_SMOKE_MAX_VRAM_PCT)
             ),
             timeout_buffer=float(
-                arguments.get("timeout_buffer", DEFAULT_FULL_TIMEOUT_BUFFER)
+                args_map.get("timeout_buffer", DEFAULT_FULL_TIMEOUT_BUFFER)
             ),
             min_full_timeout=int(
-                arguments.get("min_full_timeout", DEFAULT_MIN_FULL_TIMEOUT_SEC)
+                args_map.get("min_full_timeout", DEFAULT_MIN_FULL_TIMEOUT_SEC)
             ),
-            source=list(arguments.get("sources") or []),
+            source=list(args_map.get("sources") or []),
             json=True,
         )
         rc, payload = _invoke_guard_handler(cmd_preflight, ns)
     elif name == "kaggle_push":
-        if not arguments.get("project") or not arguments.get("dir"):
+        if not args_map.get("project") or not args_map.get("dir"):
             return _error_tool_result("kaggle_push requires 'project' and 'dir'.")
-        dry_run = bool(arguments.get("dry_run", False))
-        user_approved = bool(arguments.get("user_approved", False))
+        dry_run = bool(args_map.get("dry_run", False))
+        user_approved = bool(args_map.get("user_approved", False))
         if not dry_run and not user_approved:
             return _error_tool_result(
                 "Refusing to push without explicit user_approved=true. "
@@ -301,42 +300,42 @@ def call_mcp_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 "and set user_approved=true only after confirmation."
             )
         ns = argparse.Namespace(
-            dir=str(arguments["dir"]),
-            project=str(arguments["project"]),
-            timeout=int(arguments.get("timeout", 1200)),
-            purpose=str(arguments.get("purpose", "")),
-            source=list(arguments.get("sources") or []),
-            cpu_only=bool(arguments.get("cpu_only", False)),
-            no_run=bool(arguments.get("no_run", False)),
-            allow_below_reserve=bool(arguments.get("allow_below_reserve", False)),
+            dir=str(args_map["dir"]),
+            project=str(args_map["project"]),
+            timeout=int(args_map.get("timeout", 1200)),
+            purpose=str(args_map.get("purpose", "")),
+            source=list(args_map.get("sources") or []),
+            cpu_only=bool(args_map.get("cpu_only", False)),
+            no_run=bool(args_map.get("no_run", False)),
+            allow_below_reserve=bool(args_map.get("allow_below_reserve", False)),
             dry_run=dry_run,
         )
         rc, payload = _invoke_guard_handler(cmd_push, ns)
     elif name == "kaggle_status":
-        if not arguments.get("slug"):
+        if not args_map.get("slug"):
             return _error_tool_result("kaggle_status requires 'slug'.")
         ns = argparse.Namespace(
-            slug=str(arguments["slug"]),
-            with_quota=bool(arguments.get("with_quota", False)),
+            slug=str(args_map["slug"]),
+            with_quota=bool(args_map.get("with_quota", False)),
             json=True,
         )
         rc, payload = _invoke_guard_handler(cmd_status, ns)
     elif name == "kaggle_diagnose":
-        if not arguments.get("slug"):
+        if not args_map.get("slug"):
             return _error_tool_result("kaggle_diagnose requires 'slug'.")
         ns = argparse.Namespace(
-            slug=str(arguments["slug"]),
-            tail=int(arguments.get("tail", DEFAULT_DIAGNOSE_TAIL_LINES)),
+            slug=str(args_map["slug"]),
+            tail=int(args_map.get("tail", DEFAULT_DIAGNOSE_TAIL_LINES)),
             json=True,
         )
         rc, payload = _invoke_guard_handler(cmd_diagnose, ns)
     elif name == "kaggle_output":
-        if not arguments.get("slug") or not arguments.get("out_dir"):
+        if not args_map.get("slug") or not args_map.get("out_dir"):
             return _error_tool_result("kaggle_output requires 'slug' and 'out_dir'.")
         ns = argparse.Namespace(
-            slug=str(arguments["slug"]),
-            out=str(arguments["out_dir"]),
-            allow_failed=bool(arguments.get("allow_failed", False)),
+            slug=str(args_map["slug"]),
+            out=str(args_map["out_dir"]),
+            allow_failed=bool(args_map.get("allow_failed", False)),
         )
         rc, payload = _invoke_guard_handler(cmd_output, ns)
     else:
@@ -352,15 +351,16 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     """Process a single JSON-RPC 2.0 request/notification and return a response."""
     method = msg.get("method")
     req_id = msg.get("id")
-    params = msg.get("params") or {}
+    params_raw: Any = msg.get("params")
+    params_map: dict[str, Any] = (
+        cast(dict[str, Any], params_raw) if isinstance(params_raw, dict) else {}
+    )
 
     if req_id is None:
         return None
 
     if method == "initialize":
-        requested_ver = (
-            params.get("protocolVersion") if isinstance(params, dict) else None
-        )
+        requested_ver: Any = params_map.get("protocolVersion")
         proto = (
             requested_ver
             if isinstance(requested_ver, str) and requested_ver
@@ -380,7 +380,8 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SPEC}}
     if method == "tools/call":
-        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+        tool_name = params_map.get("name")
+        if not isinstance(tool_name, str):
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -389,7 +390,7 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
                     "message": "tools/call requires string 'name' parameter.",
                 },
             }
-        tool_result = call_mcp_tool(params["name"], params.get("arguments") or {})
+        tool_result = call_mcp_tool(tool_name, params_map.get("arguments") or {})
         return {"jsonrpc": "2.0", "id": req_id, "result": tool_result}
 
     return {
@@ -425,7 +426,7 @@ def serve_stdio(
 
         if not isinstance(msg, dict):
             continue
-        resp = handle_jsonrpc_message(msg)
+        resp = handle_jsonrpc_message(cast(dict[str, Any], msg))
         if resp is not None:
             writer.write(json.dumps(resp) + "\n")
             writer.flush()

@@ -9,7 +9,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kaggle_guard.backends import get_backend, parse_kernel_status
 from kaggle_guard.commands.preflight import build_monitoring_schedule
@@ -72,18 +72,19 @@ def verify_run_receipt(out_dir: Path, allow_failed: bool) -> int:
     if not isinstance(receipt, dict):
         print(f"[FAILED] {RECEIPT_FILENAME} must be a JSON object.", file=sys.stderr)
         return EXIT_OK if allow_failed else EXIT_KERNEL_FAILED
+    receipt_map = cast(dict[str, Any], receipt)
 
-    if receipt.get("status") != "ok":
-        err_type = receipt.get("error_type", "UnknownError")
-        err_msg = receipt.get("error_message", "(no error message)")
+    if receipt_map.get("status") != "ok":
+        err_type = receipt_map.get("error_type", "UnknownError")
+        err_msg = receipt_map.get("error_message", "(no error message)")
         print(
-            f"[FAILED] Job receipt status={receipt.get('status')!r}: "
+            f"[FAILED] Job receipt status={receipt_map.get('status')!r}: "
             f"{err_type}: {err_msg}",
             file=sys.stderr,
         )
         return EXIT_OK if allow_failed else EXIT_KERNEL_FAILED
 
-    outputs = receipt.get("outputs")
+    outputs = receipt_map.get("outputs")
     if not isinstance(outputs, list):
         print(
             f"[FAILED] {RECEIPT_FILENAME} 'outputs' must be a list.",
@@ -93,11 +94,15 @@ def verify_run_receipt(out_dir: Path, allow_failed: bool) -> int:
 
     root = out_dir.resolve()
     errors: list[str] = []
-    for item in outputs:
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+    for raw_item in cast(list[Any], outputs):
+        if not isinstance(raw_item, dict):
+            errors.append(f"Malformed output entry: {raw_item!r}")
+            continue
+        item = cast(dict[str, Any], raw_item)
+        rel = item.get("path")
+        if not isinstance(rel, str):
             errors.append(f"Malformed output entry: {item!r}")
             continue
-        rel = item["path"]
         target = (root / rel).resolve()
         try:
             target.relative_to(root)
@@ -130,7 +135,7 @@ def verify_run_receipt(out_dir: Path, allow_failed: bool) -> int:
 
     print(
         f"[VERIFIED] Receipt {RECEIPT_FILENAME}: status=ok, "
-        f"{len(outputs)} output file(s) matched size & SHA-256."
+        f"{len(cast(list[Any], outputs))} output file(s) matched size & SHA-256."
     )
     return EXIT_OK
 
@@ -235,8 +240,8 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         )
         if prev_ref not in kernel_sources:
             kernel_sources.append(prev_ref)
-    dataset_sources = list(args.dataset_source or [])
-    meta = {
+    dataset_sources: list[str] = list(args.dataset_source or [])
+    meta: dict[str, Any] = {
         "id": target_id,
         "title": slug,
         "code_file": "run.py",

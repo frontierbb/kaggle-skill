@@ -6,7 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kaggle_guard.config import (
     ALLOWED_MACHINE_SHAPE,
@@ -196,7 +196,7 @@ def validate_sources(meta: dict[str, Any], username: str) -> None:
             raw_list = []
         if not isinstance(raw_list, list):
             raise GuardBlocked(f"kernel-metadata.json '{kind}' must be a list.")
-        for entry in raw_list:
+        for entry in cast(list[Any], raw_list):
             if not isinstance(entry, str) or not entry.strip() or "/" not in entry:
                 raise GuardBlocked(
                     f"Invalid entry in '{kind}': {entry!r} (expected '<owner>/<slug>')."
@@ -218,7 +218,8 @@ def validate_sources(meta: dict[str, Any], username: str) -> None:
                 )
     comp = meta.get("competition_sources", [])
     if comp is not None and (
-        not isinstance(comp, list) or not all(isinstance(x, str) for x in comp)
+        not isinstance(comp, list)
+        or not all(isinstance(x, str) for x in cast(list[Any], comp))
     ):
         raise GuardBlocked(
             "kernel-metadata.json 'competition_sources' must be a list of strings."
@@ -286,6 +287,8 @@ def validate_kernel_dir(
         raise GuardBlocked(f"Invalid JSON in {meta_path}: {exc}") from exc
     if not isinstance(meta, dict):
         raise GuardBlocked("kernel-metadata.json must be a JSON object.")
+    meta_map = cast(dict[str, Any], meta)
+    meta = meta_map
 
     username = require_username(cfg)
     kid = meta.get("id", "")
@@ -386,6 +389,7 @@ def validate_dataset_dir(
         raise GuardBlocked(f"Invalid JSON in {meta_path}: {exc}") from exc
     if not isinstance(meta, dict):
         raise GuardBlocked("dataset-metadata.json must be a JSON object.")
+    meta = cast(dict[str, Any], meta)
     username = require_username(cfg)
     did = meta.get("id", "")
     if not isinstance(did, str) or "/" not in did:

@@ -5,21 +5,26 @@ description: Portable cross-platform skill to offload heavy ML inference, traini
 
 # Kaggle Dual T4 Worker (Runbook)
 
-Portable, cross-project skill (works on Windows, Linux, and macOS from **any** workspace without installing packages globally or into the target project). Always invoke the isolated CLI:
+Portable, cross-project skill (works on Windows, Linux, and macOS from **any** workspace without installing packages globally or into the target project). Invoke via `uv tool install` / `uvx` (recommended), MCP (`kaggle-guard-mcp`), or the legacy isolated venv launcher:
 
-**Windows (PowerShell):**
+**Recommended (`uv tool install` / `uvx` — cross-platform):**
+```bash
+# After `uv tool install .` (or `setup.ps1` / `setup.sh`):
+kaggle-guard <command>
+
+# Or zero-install via uvx:
+uvx --from git+https://github.com/frontierbb/kaggle-skill kaggle-guard <command>
+```
+
+**Legacy direct script invocation (Windows PowerShell / Bash):**
 ```powershell
 $KG = "$env:USERPROFILE\.kaggle\antigravity-venv\Scripts\python.exe"
 $GUARD = "$env:USERPROFILE\.gemini\config\plugins\kaggle-t4-worker\skills\kaggle-t4-worker\scripts\kaggle_guard.py"
 & $KG $GUARD <command>
 ```
 
-**Linux / macOS (Bash):**
-```bash
-KG="${HOME}/.kaggle/antigravity-venv/bin/python"
-GUARD="${HOME}/.gemini/config/plugins/kaggle-t4-worker/skills/kaggle-t4-worker/scripts/kaggle_guard.py"
-"${KG}" "${GUARD}" <command>
-```
+**MCP Server (Antigravity / Gemini CLI / Claude Code / Cursor):**
+Run `kaggle-guard-mcp` (or `uvx --from git+https://github.com/frontierbb/kaggle-skill kaggle-guard-mcp`) to expose schema-validated MCP tools (`kaggle_doctor`, `kaggle_quota`, `kaggle_preflight`, `kaggle_push`, `kaggle_status`, `kaggle_diagnose`, `kaggle_output`) backed by the same `kaggle_t4_worker.guard` core.
 
 > Auth token lives strictly at `~/.kaggle/access_token` (referenced via local gitignored `.env`). **Never** read, print, commit, or embed the token. Never call raw `kaggle kernels push`, `kaggle datasets create`, or any delete command.
 

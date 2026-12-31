@@ -6,14 +6,24 @@ Portable, cross-project Antigravity plugin for offloading GPU workloads (inferen
 
 ## Quick Setup on Any Machine
 
-### Windows (PowerShell)
+### Recommended: `uv tool install` / `uvx` (Windows, Linux, macOS)
+```bash
+# Install `kaggle-guard` and `kaggle-guard-mcp` globally in an isolated uv tool env:
+uv tool install git+https://github.com/frontierbb/kaggle-skill
+
+# Or run directly without installing:
+uvx --from git+https://github.com/frontierbb/kaggle-skill kaggle-guard doctor
+```
+Configure `~/.kaggle/antigravity.env` (with `KAGGLE_USERNAME=<your-handle>`) and save your `KGAT_` token at `~/.kaggle/access_token`, or run the one-command bootstrap below when cloning as an Antigravity plugin:
+
+### Antigravity Plugin Bootstrap (Windows PowerShell)
 ```powershell
 git clone https://github.com/frontierbb/kaggle-skill.git "$env:USERPROFILE\.gemini\config\plugins\kaggle-t4-worker"
 cd "$env:USERPROFILE\.gemini\config\plugins\kaggle-t4-worker"
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-### Linux / macOS (Bash)
+### Antigravity Plugin Bootstrap (Linux / macOS Bash)
 ```bash
 git clone https://github.com/frontierbb/kaggle-skill.git "${HOME}/.gemini/config/plugins/kaggle-t4-worker"
 cd "${HOME}/.gemini/config/plugins/kaggle-t4-worker"
@@ -21,11 +31,29 @@ bash ./setup.sh
 ```
 
 The setup script:
-1. Creates an isolated Python venv at `~/.kaggle/antigravity-venv` from `requirements.txt`.
+1. Installs `kaggle-guard` and `kaggle-guard-mcp` via `uv tool install` (falling back to `~/.kaggle/antigravity-venv` only if `uv` is not installed).
 2. Prompts for your Kaggle username and writes a local non-secret `.env`.
 3. Securely prompts once for your `KGAT_` token (hidden input, locked permissions).
-4. Runs `kaggle_guard.py doctor` to inspect this machine's CPU, RAM, local GPU (NVIDIA / Apple Silicon / CPU-only), OS, and Python version, saving a local compatibility profile at `~/.kaggle/antigravity_host_profile.json`.
-5. Verifies connectivity via `kaggle_guard.py quota`. Antigravity loads the plugin automatically on the next turn.
+4. Runs `kaggle-guard doctor` to inspect this machine's CPU, RAM, local GPU (NVIDIA / Apple Silicon / CPU-only), OS, and Python version, saving a local compatibility profile at `~/.kaggle/antigravity_host_profile.json`.
+5. Verifies connectivity via `kaggle-guard quota`. Antigravity loads the plugin automatically on the next turn.
+
+## MCP Server (Gemini CLI, Claude Code, Cursor, Antigravity)
+The package includes a zero-dependency stdio MCP server (`kaggle-guard-mcp`) wrapping the same `kaggle_t4_worker.guard` core with strict JSON schemas (`kaggle_doctor`, `kaggle_quota`, `kaggle_preflight`, `kaggle_push` with `user_approved` guard, `kaggle_status`, `kaggle_diagnose`, `kaggle_output`):
+
+```json
+{
+  "mcpServers": {
+    "kaggle-t4-worker": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/frontierbb/kaggle-skill",
+        "kaggle-guard-mcp"
+      ]
+    }
+  }
+}
+```
 
 ## First-Run Host Profiling (`doctor`)
 Whenever the plugin is attached to a new machine, the agent runs `kaggle_guard.py doctor` first. It automatically detects:
@@ -35,7 +63,8 @@ Whenever the plugin is attached to a new machine, the agent runs `kaggle_guard.p
 
 ## What's Inside
 - `plugin.json` — Plugin manifest (`kaggle-t4-worker`).
-- `pyproject.toml` — Tooling config (`ruff`, `pyright` basic mode, `pytest`).
+- `pyproject.toml` — Standard Python package (`kaggle-t4-worker`) with `[project.scripts]` (`kaggle-guard`, `kaggle-guard-mcp`) plus `ruff`, `pyright`, `pytest` config.
+- `kaggle_t4_worker/` — Core Python package (`guard.py`, `cli.py`, `mcp_server.py`) shared by both the CLI and the stdio MCP server.
 - `setup.ps1` / `setup.sh` + `requirements.txt` — Cross-platform portable bootstrap (`kaggle==2.2.5`, `six==1.17.0`, `pyyaml`).
 - `rules/AGENTS.md` — Always-on governance rules (plain Markdown without frontmatter; first-run host profiling, 1-shot user approval, TPU ban, private-only, strict prefix allowlist including `*_sources`, timeout-aware `2.0h` reserve floor, honest failure reporting, secret hygiene).
 - `skills/kaggle-t4-worker/SKILL.md` — Operational runbook for Antigravity.

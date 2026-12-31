@@ -32,35 +32,31 @@ $GuardPy     = Join-Path $PluginRoot "skills\kaggle-t4-worker\scripts\kaggle_gua
 Write-Host "=== kaggle-t4-worker setup (Windows) ===" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $KaggleDir | Out-Null
 
-# 1. Create isolated venv & install dependencies
+# 1. Install `kaggle-guard` & `kaggle-guard-mcp` via `uv tool install` (fallback: venv)
 $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
 if (-not $uvCmd -and (Test-Path (Join-Path $env:USERPROFILE ".local\bin\uv.exe"))) {
     $uvCmd = Join-Path $env:USERPROFILE ".local\bin\uv.exe"
 }
 
+$UseUvTool = $false
 if ($uvCmd) {
     $uvPath = if ($uvCmd -is [string]) { $uvCmd } else { $uvCmd.Source }
-    Write-Host "[1/5] Creating/updating venv via uv -> $VenvDir"
-    if (-not (Test-Path $VenvPy)) {
-        & $uvPath venv $VenvDir --python 3.12
-        if ($LASTEXITCODE -ne 0) {
-            & $uvPath venv $VenvDir
-            if ($LASTEXITCODE -ne 0) { throw "uv venv failed." }
-        }
-    }
-    & $uvPath pip install --python $VenvPy -r $ReqFile --link-mode=copy
-    if ($LASTEXITCODE -ne 0) { throw "uv pip install failed." }
+    Write-Host "[1/5] Installing kaggle-t4-worker via uv tool install -> kaggle-guard / kaggle-guard-mcp"
+    & $uvPath tool install --force $PluginRoot
+    if ($LASTEXITCODE -ne 0) { throw "uv tool install failed." }
+    $UseUvTool = $true
 } else {
     $pyCmd = Get-Command python -ErrorAction SilentlyContinue
     if (-not $pyCmd) {
-        throw "Neither 'uv' nor 'python' was found on PATH. Install Python 3.11+ or uv first."
+        throw "Neither 'uv' nor 'python' was found on PATH. Install uv (recommended) or Python 3.11+."
     }
-    Write-Host "[1/5] Creating/updating venv via python -> $VenvDir"
+    Write-Host "[1/5] Creating/updating fallback venv via python -> $VenvDir"
     if (-not (Test-Path $VenvPy)) {
         & $pyCmd.Source -m venv $VenvDir
         if ($LASTEXITCODE -ne 0) { throw "python -m venv failed." }
     }
     & $VenvPy -m pip install --upgrade pip
+    & $VenvPy -m pip install --no-deps -e $PluginRoot
     & $VenvPy -m pip install -r $ReqFile
     if ($LASTEXITCODE -ne 0) { throw "pip install failed." }
 }
@@ -117,7 +113,11 @@ if (-not (Test-Path $TokenFile)) {
 
 # 4. Profile host CPU/GPU/RAM/Python & save compatibility profile
 Write-Host "[4/5] Profiling local host hardware & compatibility..."
-& $VenvPy $GuardPy doctor
+if ($UseUvTool) {
+    & kaggle-guard doctor
+} else {
+    & $VenvPy $GuardPy doctor
+}
 
 # 5. Verify quota & plugin location
 $expectedPluginDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\kaggle-t4-worker"
@@ -127,7 +127,11 @@ if ($PluginRoot.TrimEnd('\').ToLower() -ne $expectedPluginDir.ToLower()) {
 
 if (Test-Path $TokenFile) {
     Write-Host "[5/5] Verifying Kaggle connectivity..."
-    & $VenvPy $GuardPy quota
+    if ($UseUvTool) {
+        & kaggle-guard quota
+    } else {
+        & $VenvPy $GuardPy quota
+    }
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "Quota check failed — verify your KGAT_ token at https://www.kaggle.com/settings."
         exit $LASTEXITCODE

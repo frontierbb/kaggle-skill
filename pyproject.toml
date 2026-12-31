@@ -1,3 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kaggle-t4-worker"
+version = "1.2.0"
+description = "Hard-enforced Kaggle Dual T4 CLI wrapper & MCP server with host profiling, quota reserve, multi-file bundling, and structured diagnosis."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "kaggle==2.2.5",
+    "six==1.17.0",
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+kaggle-guard = "kaggle_t4_worker.cli:main"
+kaggle-guard-mcp = "kaggle_t4_worker.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["kaggle_t4_worker"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills/kaggle-t4-worker/assets" = "kaggle_t4_worker/_assets"
+
 [tool.ruff]
 target-version = "py312"
 line-length = 88
@@ -16,8 +43,7 @@ convention = "google"
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "basic"
-extraPaths = ["skills/kaggle-t4-worker/scripts"]
-include = ["skills/kaggle-t4-worker/scripts", "tests"]
+include = ["kaggle_t4_worker", "skills/kaggle-t4-worker/scripts", "tests"]
 exclude = ["skills/kaggle-t4-worker/assets"]
 
 [tool.pytest.ini_options]

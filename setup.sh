@@ -19,20 +19,20 @@ RESERVE_HOURS="${KAGGLE_GPU_RESERVE_HOURS:-2.0}"
 echo "=== kaggle-t4-worker setup (Linux/macOS) ==="
 mkdir -p "${KAGGLE_DIR}"
 
-# 1. Create isolated venv & install dependencies
+# 1. Install `kaggle-guard` & `kaggle-guard-mcp` via `uv tool install` (fallback: venv)
+USE_UV_TOOL=0
 if command -v uv >/dev/null 2>&1; then
-  echo "[1/5] Creating/updating venv via uv -> ${VENV_DIR}"
-  if [[ ! -x "${VENV_PY}" ]]; then
-    uv venv "${VENV_DIR}" --python 3.12 || uv venv "${VENV_DIR}"
-  fi
-  uv pip install --python "${VENV_PY}" -r "${REQ_FILE}" --link-mode=copy
+  echo "[1/5] Installing kaggle-t4-worker via uv tool install -> kaggle-guard / kaggle-guard-mcp"
+  uv tool install --force "${PLUGIN_ROOT}"
+  USE_UV_TOOL=1
 elif command -v python3 >/dev/null 2>&1; then
-  echo "[1/5] Creating/updating venv via python3 -> ${VENV_DIR}"
+  echo "[1/5] Creating/updating fallback venv via python3 -> ${VENV_DIR}"
   if [[ ! -x "${VENV_PY}" ]]; then
     python3 -m venv "${VENV_DIR}"
   fi
   "${VENV_PY}" -m pip install --upgrade pip
   "${VENV_PY}" -m pip install -r "${REQ_FILE}"
+  "${VENV_PY}" -m pip install --no-deps -e "${PLUGIN_ROOT}"
 else
   echo "ERROR: Neither 'uv' nor 'python3' was found on PATH." >&2
   exit 1
@@ -81,10 +81,18 @@ fi
 
 # 4. Profile host CPU/GPU/RAM/Python & save compatibility profile
 echo "[4/5] Profiling local host hardware & compatibility..."
-"${VENV_PY}" "${GUARD_PY}" doctor
+if [[ "${USE_UV_TOOL}" -eq 1 ]]; then
+  kaggle-guard doctor
+else
+  "${VENV_PY}" "${GUARD_PY}" doctor
+fi
 
 # 5. Verify quota
 echo "[5/5] Verifying Kaggle connectivity..."
-"${VENV_PY}" "${GUARD_PY}" quota
+if [[ "${USE_UV_TOOL}" -eq 1 ]]; then
+  kaggle-guard quota
+else
+  "${VENV_PY}" "${GUARD_PY}" quota
+fi
 
 echo "[DONE] kaggle-t4-worker is ready! Antigravity will auto-load it on the next turn."

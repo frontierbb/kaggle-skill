@@ -1,7 +1,7 @@
 {
   "name": "kaggle-t4-worker",
   "displayName": "Kaggle Dual T4 Worker",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "frontierbb",
   "repository": "https://github.com/frontierbb/kaggle-skill",
   "description": "Portable cross-platform Antigravity plugin for offloading ML workloads to Kaggle Dual T4 (NvidiaTeslaT4) with first-run host profiling, per-project isolation, TPU ban, timeout-aware 2.0h quota reserve guard, multi-file bundling, and virtual collections.",

@@ -9,11 +9,10 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS_DIR = REPO_ROOT / "skills" / "kaggle-t4-worker" / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import kaggle_guard  # noqa: E402 - script path must be injected before import
+from kaggle_t4_worker import guard as kaggle_guard  # noqa: E402 - repo root injected
 
 FAKE_TOKEN = "KGAT_FAKE_TEST_TOKEN_0123456789abcdef"
 
@@ -152,6 +151,7 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setenv("FAKE_KAGGLE_STATE", str(state_file))
     monkeypatch.setenv("FAKE_KAGGLE_LOG", str(log_file))
     monkeypatch.setattr(kaggle_guard, "ENV_FILE", env_file)
+    monkeypatch.setattr(kaggle_guard, "USER_ENV_FILE", tmp_path / "missing.env")
     monkeypatch.setattr(kaggle_guard, "_resolve_kaggle_exe", lambda cfg: str(shim))
 
     def set_state(**kwargs: Any) -> None:

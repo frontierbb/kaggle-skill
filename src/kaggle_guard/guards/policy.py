@@ -19,7 +19,11 @@ from kaggle_guard.config import (
     require_username,
 )
 from kaggle_guard.guards.ast_check import check_no_sibling_imports
-from kaggle_guard.guards.secrets import is_forbidden_filename, scan_file_for_secrets
+from kaggle_guard.guards.secrets import (
+    is_forbidden_filename,
+    scan_dir_with_optional_gitleaks,
+    scan_file_for_secrets,
+)
 
 
 def sanitize_name(raw: str) -> str:
@@ -269,6 +273,7 @@ def validate_kernel_dir(
     project: str,
     cpu_only: bool = False,
     collision_checker: Any = None,
+    use_gitleaks: bool = False,
 ) -> dict[str, Any]:
     """Enforce all kernel metadata, symlink, source, sibling-import, & secret rules."""
     if job_dir.is_symlink():
@@ -363,6 +368,7 @@ def validate_kernel_dir(
     active_tok = read_active_token(cfg)
     scan_file_for_secrets(code_path, active_tok, display_name=code_path.name)
     scan_file_for_secrets(meta_path, active_tok, display_name=meta_path.name)
+    scan_dir_with_optional_gitleaks(job_dir, required=use_gitleaks)
     check_no_sibling_imports(job_dir, code_path)
     return meta
 
@@ -372,6 +378,7 @@ def validate_dataset_dir(
     cfg: dict[str, Any],
     project: str,
     collision_checker: Any = None,
+    use_gitleaks: bool = False,
 ) -> dict[str, Any]:
     """Validate dataset metadata, prefix isolation, symlinks, and secrets."""
     if ds_dir.is_symlink():
@@ -428,4 +435,5 @@ def validate_dataset_dir(
         if reason:
             raise GuardBlocked(f"Forbidden {reason} inside dataset dir: {rel}")
         scan_file_for_secrets(p, active_tok, display_name=str(rel))
+    scan_dir_with_optional_gitleaks(ds_dir, required=use_gitleaks)
     return meta

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from kaggle_guard.backends import get_backend, parse_kernel_status
+from kaggle_guard.commands.diagnose import compact_progress_logs
 from kaggle_guard.commands.preflight import build_monitoring_schedule
 from kaggle_guard.commands.quota import cmd_quota, fetch_quota
 from kaggle_guard.config import (
@@ -279,6 +280,7 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         allow_oversized=overflow_dir is not None,
         project=project,
         job=args.job,
+        use_gitleaks=bool(getattr(args, "gitleaks", False)),
     )
     entry_kind = validate_bundle_entry(args.entry, included_files)
     bundle_sha256 = hashlib.sha256(zip_bytes).hexdigest()
@@ -371,6 +373,7 @@ def cmd_validate(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         project=proj,
         cpu_only=args.cpu_only,
         collision_checker=check_no_cross_project_collision,
+        use_gitleaks=bool(getattr(args, "gitleaks", False)),
     )
     code_path = (job_dir.resolve() / str(meta["code_file"])).resolve()
     dual_warn = check_dual_t4_utilization(meta, code_path)
@@ -587,14 +590,23 @@ def cmd_files(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 
 
 def cmd_logs(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
-    """Print execution logs of an Antigravity kernel."""
+    """Print execution logs of an Antigravity kernel (compacting tqdm by default)."""
     username = require_username(cfg)
     ref, _ = normalize_read_slug(args.slug, username)
     res = get_backend(cfg).kernel_logs(ref)
     if res.returncode != 0:
         print(res.stderr or res.stdout, file=sys.stderr)
         return res.returncode
-    lines = res.stdout.splitlines()
+    raw_logs = res.stdout
+    collapsed = 0
+    if not getattr(args, "raw", False):
+        raw_logs, collapsed = compact_progress_logs(raw_logs)
+    lines = raw_logs.splitlines()
+    if collapsed > 0:
+        print(
+            f"[INFO] Collapsed {collapsed} progress-bar redraw(s) "
+            "(pass --raw for full)."
+        )
     if args.tail and len(lines) > args.tail:
         omitted = len(lines) - args.tail
         print(f"... ({omitted} earlier lines omitted; showing last {args.tail}) ...")

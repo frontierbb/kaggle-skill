@@ -289,6 +289,50 @@ DIAGNOSE_RULES: list[dict[str, Any]] = [
 ]
 
 
+# Matches tqdm / HuggingFace progress bar lines (carriage-return or newline mode).
+_PROGRESS_BAR_RE = re.compile(
+    r"^(?P<prefix>.*?)\s*(?:\b\d{1,3}%\|.*|\b\d+/\d+\s+\[[^\]]*(?:it/s|s/it)[^\]]*\])$"
+)
+
+
+def compact_progress_logs(raw: str) -> tuple[str, int]:
+    r"""Collapse `\r` redraws and repeated tqdm progress-bar frames.
+
+    Returns `(compacted_text, collapsed_count)` to save LLM context window
+    without losing the final progress state or surrounding error lines.
+    """
+    normalized = raw.replace("\r\n", "\n")
+    collapsed = 0
+    out_lines: list[str] = []
+    last_bar_prefix: str | None = None
+
+    for raw_line in normalized.split("\n"):
+        if "\r" in raw_line:
+            segments = [seg for seg in raw_line.split("\r") if seg.strip()]
+            if segments:
+                collapsed += max(0, len(segments) - 1)
+                line = segments[-1]
+            else:
+                line = ""
+        else:
+            line = raw_line
+
+        m = _PROGRESS_BAR_RE.match(line.strip())
+        if m:
+            prefix = m.group("prefix").strip()
+            if last_bar_prefix is not None and prefix == last_bar_prefix and out_lines:
+                out_lines[-1] = line
+                collapsed += 1
+                continue
+            last_bar_prefix = prefix
+        else:
+            last_bar_prefix = None
+
+        out_lines.append(line)
+
+    return "\n".join(out_lines), collapsed
+
+
 def classify_kaggle_logs(
     log_text: str,
     status_state: str,
@@ -446,10 +490,17 @@ def cmd_diagnose(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             print(f"[ERROR] Failed to fetch kernel logs: {detail}", file=sys.stderr)
         return EXIT_ERR
 
+    compacted_logs, collapsed = compact_progress_logs(logs_res.stdout)
     diag = classify_kaggle_logs(
-        logs_res.stdout, status_state=state, tail_lines=args.tail
+        compacted_logs, status_state=state, tail_lines=args.tail
     )
-    payload: dict[str, Any] = {"id": ref, "slug": slug, "state": state, **diag}
+    payload: dict[str, Any] = {
+        "id": ref,
+        "slug": slug,
+        "state": state,
+        "collapsed_progress_lines": collapsed,
+        **diag,
+    }
     if args.json:
         print(json.dumps(payload, indent=2))
     else:

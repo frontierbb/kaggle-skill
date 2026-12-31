@@ -222,6 +222,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not filter bundle files using .gitignore rules.",
     )
+    p_b.add_argument(
+        "--gitleaks",
+        action="store_true",
+        help="Also run external `gitleaks detect` across the source directory.",
+    )
     p_b.add_argument("--kernel-source", action="append", default=[])
     p_b.add_argument("--dataset-source", action="append", default=[])
     p_b.add_argument("--competition-source", action="append", default=[])
@@ -244,6 +249,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_v.add_argument("--dir", required=True)
     p_v.add_argument("--project", required=True)
     p_v.add_argument("--cpu-only", action="store_true")
+    p_v.add_argument(
+        "--gitleaks",
+        action="store_true",
+        help="Also run external `gitleaks detect` across the job directory.",
+    )
 
     p_p = sub.add_parser(
         "push",
@@ -300,6 +310,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_lg.add_argument(
         "--tail", type=int, default=120, help="Show last N lines (0 = all)."
     )
+    p_lg.add_argument(
+        "--raw",
+        action="store_true",
+        help="Disable tqdm / progress-bar compaction and print raw logs.",
+    )
 
     p_dg = sub.add_parser(
         "diagnose",
@@ -345,6 +360,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc.add_argument("--project", required=True)
     p_dc.add_argument("--purpose", default="")
     p_dc.add_argument("--dry-run", action="store_true")
+    p_dc.add_argument(
+        "--gitleaks",
+        action="store_true",
+        help="Also run external `gitleaks detect` across the dataset directory.",
+    )
 
     p_dv = sub.add_parser(
         "dataset-version", help="Push a new version of a PRIVATE Kaggle dataset."
@@ -354,6 +374,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dv.add_argument("-m", "--message", required=True)
     p_dv.add_argument("--purpose", default="")
     p_dv.add_argument("--dry-run", action="store_true")
+    p_dv.add_argument(
+        "--gitleaks",
+        action="store_true",
+        help="Also run external `gitleaks detect` across the dataset directory.",
+    )
 
     p_r = sub.add_parser(
         "register",

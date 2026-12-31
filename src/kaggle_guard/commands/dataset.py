@@ -51,6 +51,7 @@ def cmd_dataset_create(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         cfg,
         project,
         collision_checker=check_no_cross_project_collision,
+        use_gitleaks=bool(getattr(args, "gitleaks", False)),
     )
     slug = meta["title"]
     kargs = ["datasets", "create", "-p", str(ds_dir), "-r", "zip"]
@@ -83,6 +84,7 @@ def cmd_dataset_version(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         cfg,
         project,
         collision_checker=check_no_cross_project_collision,
+        use_gitleaks=bool(getattr(args, "gitleaks", False)),
     )
     slug = meta["title"]
     if args.dry_run:

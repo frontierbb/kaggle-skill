@@ -27,7 +27,11 @@ from kaggle_guard.config import (
     load_template_text,
 )
 from kaggle_guard.guards.policy import build_versioned_dataset_slug
-from kaggle_guard.guards.secrets import is_forbidden_filename, scan_file_for_secrets
+from kaggle_guard.guards.secrets import (
+    is_forbidden_filename,
+    scan_dir_with_optional_gitleaks,
+    scan_file_for_secrets,
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -194,6 +198,7 @@ def build_bundle_zip(
     allow_oversized: bool = False,
     project: str = "",
     job: str = "",
+    use_gitleaks: bool = False,
 ) -> tuple[bytes, list[str], list[tuple[str, int]]]:
     """Build a deterministic ZIP of `src_dir` after ignore, symlink & secret checks."""
     if src_dir.is_symlink():
@@ -247,6 +252,7 @@ def build_bundle_zip(
 
     if not collected:
         raise GuardBlocked(f"No files found to bundle inside {src_root}.")
+    scan_dir_with_optional_gitleaks(src_root, required=use_gitleaks)
 
     collected.sort(key=lambda item: item[0])
     buf = io.BytesIO()

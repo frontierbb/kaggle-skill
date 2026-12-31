@@ -233,12 +233,20 @@ def _scan_archive_for_secrets(path: Path, display_name: str, active_token: str) 
         ) from exc
 
 
-def run_optional_gitleaks(target_path: Path) -> None:
-    """Optionally invoke `gitleaks detect` when KAGGLE_GUARD_USE_GITLEAKS=1."""
-    if os.environ.get("KAGGLE_GUARD_USE_GITLEAKS", "").strip() != "1":
+def scan_dir_with_optional_gitleaks(
+    target_path: Path, *, required: bool = False
+) -> None:
+    """Run `gitleaks detect` once over `target_path` when enabled via flag or env."""
+    env_enabled = os.environ.get("KAGGLE_GUARD_USE_GITLEAKS", "").strip() == "1"
+    if not required and not env_enabled:
         return
     exe = shutil.which("gitleaks")
     if not exe:
+        if required:
+            raise GuardBlocked(
+                "--gitleaks was requested, but the 'gitleaks' binary was not found "
+                "on PATH. Install gitleaks or omit --gitleaks."
+            )
         return
     res = subprocess.run(
         [exe, "detect", "--no-git", "--source", str(target_path), "--exit-code", "1"],
@@ -270,4 +278,3 @@ def scan_file_for_secrets(
             scan_stream_for_secrets(fh, label, active_token)
     except OSError as exc:
         raise GuardBlocked(f"Cannot read '{label}' for secret scanning: {exc}") from exc
-    run_optional_gitleaks(path)

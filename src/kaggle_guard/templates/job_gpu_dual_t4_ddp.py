@@ -10,6 +10,7 @@ via `kernel_sources` (`--resume-from <prev-slug>` -> `/kaggle/input/<prev-slug>/
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import importlib.metadata
@@ -18,6 +19,7 @@ import os
 import platform
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -37,6 +39,8 @@ SEED = 42
 SMOKE_MODE = True  # Set False only after smoke run passes and receipt is verified
 SMOKE_SAMPLES = 8  # Sample count processed in smoke mode for telemetry estimation
 FULL_SAMPLES = 1000  # Target sample count for full run ETA projection
+MAX_WALL_SEC = int(os.environ.get("AG_MAX_WALL_SEC", "42000"))  # 11h40m safe cap
+DRAIN_MARGIN_SEC = int(os.environ.get("AG_DRAIN_MARGIN_SEC", "300"))  # 5m flush buffer
 CHECKPOINT_SUBDIR = "checkpoints"
 PINNED_PACKAGES: list[str] = []  # __PINNED_PACKAGES__
 
@@ -114,6 +118,46 @@ def _sha256_file(path: Path) -> str:
 
 def _utc_now() -> str:
     return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class SafeDrainGuard:
+    """Trigger graceful checkpoint flush & exit 0 before Kaggle's 12h hard kill."""
+
+    def __init__(
+        self, max_wall_sec: int = MAX_WALL_SEC, drain_margin_sec: int = DRAIN_MARGIN_SEC
+    ) -> None:
+        self.started_at = time.monotonic()
+        self.max_wall_sec = max(1, int(max_wall_sec))
+        self.drain_margin_sec = max(0, int(drain_margin_sec))
+        self.deadline = self.started_at + max(
+            1, self.max_wall_sec - self.drain_margin_sec
+        )
+        self._signal_reason: str | None = None
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                with contextlib.suppress(ValueError, OSError):
+                    signal.signal(sig, self._on_signal)
+
+    def _on_signal(self, signum: int, _frame: Any) -> None:
+        self._signal_reason = f"signal:{signum}"
+        print(
+            f"[DRAIN] Caught {self._signal_reason}; flushing checkpoint before exit 0.",
+            flush=True,
+        )
+
+    def remaining_sec(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+    def should_drain(self) -> bool:
+        return self._signal_reason is not None or time.monotonic() >= self.deadline
+
+    def reason(self) -> str | None:
+        if self._signal_reason is not None:
+            return self._signal_reason
+        if time.monotonic() >= self.deadline:
+            return f"wall_clock_drain({self.max_wall_sec}s - {self.drain_margin_sec}s)"
+        return None
 
 
 def _select_t4_dtype() -> Any:
@@ -276,6 +320,7 @@ def run_ddp_training(
     resume_from: Path | None,
     smoke_mode: bool,
     metrics: dict[str, Any],
+    drain: SafeDrainGuard | None = None,
 ) -> list[Path]:
     """Launch a 2-GPU DDP training worker via torchrun (or accelerate launch).
 
@@ -341,6 +386,8 @@ if __name__ == "__main__":
     env["AG_DDP_STATE_FILE"] = str(state_file)
     env["AG_START_STEP"] = str(start_step)
     env["AG_N_SAMPLES"] = str(n_samples)
+    if drain is not None:
+        env["AG_DRAIN_REMAINING_SEC"] = str(int(drain.remaining_sec()))
 
     torchrun_exe = shutil.which("torchrun")
     if torchrun_exe:
@@ -373,6 +420,7 @@ def run_balanced_inference(
     resume_from: Path | None,
     smoke_mode: bool,
     metrics: dict[str, Any],
+    drain: SafeDrainGuard | None = None,
 ) -> list[Path]:
     """Multi-GPU inference template using device_map='balanced' across 2x T4.
 
@@ -449,6 +497,7 @@ def main() -> int:
             flush=True,
         )
 
+    drain = SafeDrainGuard()
     resume_path = _find_resume_checkpoint(RESUME_KERNEL_SLUG)
     receipt: dict[str, Any] = {
         "schema_version": 1,
@@ -457,6 +506,8 @@ def main() -> int:
         "resume_kernel_slug": RESUME_KERNEL_SLUG or None,
         "resume_checkpoint_path": str(resume_path) if resume_path else None,
         "latest_checkpoint": None,
+        "drained_early": False,
+        "drain_reason": None,
         "status": "error",
         "smoke_mode": SMOKE_MODE,
         "started_at_utc": started_at,
@@ -494,6 +545,7 @@ def main() -> int:
                 resume_from=resume_path,
                 smoke_mode=SMOKE_MODE,
                 metrics=metrics,
+                drain=drain,
             )
         else:
             produced = run_ddp_training(
@@ -502,8 +554,11 @@ def main() -> int:
                 resume_from=resume_path,
                 smoke_mode=SMOKE_MODE,
                 metrics=metrics,
+                drain=drain,
             )
         workload_sec = max(time.perf_counter() - t_work0, 1e-6)
+        receipt["drained_early"] = drain.should_drain()
+        receipt["drain_reason"] = drain.reason()
         receipt["latest_checkpoint"] = metrics.get("latest_checkpoint")
         receipt["telemetry"] = _build_telemetry(
             setup_sec=setup_sec,

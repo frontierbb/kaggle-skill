@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -73,18 +74,25 @@ def _default_watch_dir() -> Path:
     return Path.home() / ".kaggle" / "antigravity_watch"
 
 
+_PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
+
+
 def _validate_webhook_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url.strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise GuardBlocked(
-            f"Invalid --webhook URL {url!r}: must be an http:// or https:// URL."
+            f"Invalid --webhook URL {url!r}: must be an http:// or https:// URL "
+            "with a valid hostname."
         )
     return url.strip()
 
 
 def _split_command_template(cmd: str) -> list[str]:
     """Split a command template into argv tokens safely on Windows and POSIX."""
-    tokens = shlex.split(cmd, posix=(os.name != "nt"))
+    try:
+        tokens = shlex.split(cmd, posix=(os.name != "nt"))
+    except ValueError as exc:
+        raise GuardBlocked(f"Invalid --on-finish-cmd syntax: {exc}") from exc
     if os.name == "nt":
         # `posix=False` preserves Windows backslashes but leaves outer quotes intact.
         cleaned: list[str] = []
@@ -224,6 +232,14 @@ def _event_placeholders(
     }
 
 
+def _expand_placeholders(text: str, ctx: dict[str, str]) -> str:
+    """Expand `{key}` placeholders in a single pass to prevent double-substitution."""
+    return _PLACEHOLDER_RE.sub(
+        lambda m: ctx.get(m.group(1), m.group(0)),
+        text,
+    )
+
+
 def build_callback_argv(
     event: dict[str, Any],
     *,
@@ -235,19 +251,11 @@ def build_callback_argv(
     ctx = _event_placeholders(event, event_file)
     if agent_callback:
         prefix = AGENT_CALLBACK_PRESETS[agent_callback]
-        prompt = CALLBACK_SAFETY_PROMPT
-        for key, val in ctx.items():
-            prompt = prompt.replace(f"{{{key}}}", val)
+        prompt = _expand_placeholders(CALLBACK_SAFETY_PROMPT, ctx)
         return [*prefix, prompt]
     if on_finish_cmd:
         raw_tokens = _split_command_template(on_finish_cmd)
-        argv: list[str] = []
-        for token in raw_tokens:
-            expanded = token
-            for key, val in ctx.items():
-                expanded = expanded.replace(f"{{{key}}}", val)
-            argv.append(expanded)
-        return argv
+        return [_expand_placeholders(token, ctx) for token in raw_tokens]
     return None
 
 
@@ -273,20 +281,29 @@ def run_finish_callback(
             "KAGGLE_WATCH_PRIMARY_CODE": ctx["primary_code"],
         }
     )
+    resolved_argv = list(argv)
+    if resolved_argv:
+        # Resolve .cmd/.bat shims (e.g. npm-installed claude/codex/gemini) on Windows.
+        found = shutil.which(resolved_argv[0])
+        if found:
+            resolved_argv[0] = found
     try:
         res = subprocess.run(
-            argv,
+            resolved_argv,
             cwd=str(cwd) if cwd else None,
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_sec,
             check=False,
         )
         return {
             "ok": res.returncode == 0,
             "returncode": res.returncode,
-            "command": argv,
+            "command": resolved_argv,
             "stdout_tail": (res.stdout or "")[-400:].strip(),
             "stderr_tail": (res.stderr or "")[-400:].strip(),
             "error": None,
@@ -295,7 +312,7 @@ def run_finish_callback(
         return {
             "ok": False,
             "returncode": None,
-            "command": argv,
+            "command": resolved_argv,
             "stdout_tail": "",
             "stderr_tail": "",
             "error": f"Callback timed out after {timeout_sec}s.",
@@ -304,7 +321,7 @@ def run_finish_callback(
         return {
             "ok": False,
             "returncode": None,
-            "command": argv,
+            "command": resolved_argv,
             "stdout_tail": "",
             "stderr_tail": "",
             "error": str(exc),

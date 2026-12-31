@@ -187,6 +187,22 @@ def test_watch_blocks_personal_slug_bad_interval_and_bad_webhook(
             webhook_url="file:///etc/passwd",
         )
 
+    with pytest.raises(GuardBlocked, match="hostname"):
+        watch_mod.watch_kernel(
+            cfg,
+            slug_arg="antigravity-demo-w3",
+            interval_sec=60,
+            webhook_url="http://:80",
+        )
+
+    with pytest.raises(GuardBlocked, match="syntax"):
+        watch_mod.watch_kernel(
+            cfg,
+            slug_arg="antigravity-demo-w3",
+            interval_sec=60,
+            on_finish_cmd='echo "unbalanced quote',
+        )
+
     with pytest.raises(GuardBlocked, match="not both"):
         watch_mod.watch_kernel(
             cfg,
@@ -335,3 +351,55 @@ def test_spawn_detached_watcher_does_not_pass_detach_and_sets_defaults(
     assert "codex" in spawned["cmd"]
     assert "--auto-output" in spawned["cmd"]
     assert "--desktop" in spawned["cmd"]
+
+
+def test_build_callback_argv_single_pass_prevents_double_substitution(
+    tmp_path: Path,
+) -> None:
+    # If output_dir literally contains `{slug}`, it must not be re-expanded.
+    event_file = tmp_path / "ev.json"
+    argv = watch_mod.build_callback_argv(
+        {
+            "id": "u/antigravity-demo-x",
+            "slug": "antigravity-demo-x",
+            "state": "COMPLETE",
+            "ok": True,
+            "output_dir": "/tmp/dir-{slug}",
+            "diagnosis": None,
+        },
+        event_file=event_file,
+        on_finish_cmd="notify {output_dir} {slug}",
+    )
+    assert argv == ["notify", "/tmp/dir-{slug}", "antigravity-demo-x"]
+
+
+def test_run_finish_callback_resolves_executable_and_uses_safe_stdio(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    captured: dict[str, Any] = {}
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(watch_mod.shutil, "which", lambda _exe: "C:/bin/claude.cmd")
+    monkeypatch.setattr(watch_mod.subprocess, "run", fake_run)
+
+    res = watch_mod.run_finish_callback(
+        ["claude", "-p", "hi"],
+        {
+            "id": "u/antigravity-demo-x",
+            "slug": "antigravity-demo-x",
+            "state": "COMPLETE",
+        },
+        event_file=tmp_path / "ev.json",
+    )
+    assert res["ok"] is True
+    assert captured["argv"][0] == "C:/bin/claude.cmd"
+    assert captured["kwargs"]["stdin"] == subprocess.DEVNULL
+    assert captured["kwargs"]["encoding"] == "utf-8"
+    assert captured["kwargs"]["errors"] == "replace"

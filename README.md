@@ -38,7 +38,7 @@ The setup script:
 5. Verifies connectivity via `kaggle-guard quota`. Antigravity loads the plugin automatically on the next turn.
 
 ## MCP Server (Gemini CLI, Claude Code, Cursor, Antigravity)
-The package includes a zero-dependency stdio MCP server (`kaggle-guard-mcp`) wrapping the same `kaggle_t4_worker.guard` core with strict JSON schemas (`kaggle_doctor`, `kaggle_quota`, `kaggle_preflight`, `kaggle_push` with `user_approved` guard, `kaggle_status`, `kaggle_diagnose`, `kaggle_output`):
+The package includes a zero-dependency stdio MCP server (`kaggle-guard-mcp`) wrapping the same `kaggle_guard` core with strict JSON schemas (`kaggle_doctor`, `kaggle_quota`, `kaggle_preflight`, `kaggle_push` with `user_approved` guard, `kaggle_status`, `kaggle_diagnose`, `kaggle_output`, and `kaggle_watch_start` for non-blocking detached monitoring):
 
 ```json
 {
@@ -55,6 +55,22 @@ The package includes a zero-dependency stdio MCP server (`kaggle-guard-mcp`) wra
 }
 ```
 
+## Event-Driven Background Monitoring (`watch --detach`)
+To automate long-running Kaggle jobs end-to-end with **0 LLM tokens while waiting** (without blocking a coding agent's shell tool call), spawn a detached local watcher immediately after `push`:
+
+```powershell
+kaggle-guard watch antigravity-<project>-<job> --detach `
+  --auto-output ./outputs/run1 `
+  --agent-callback claude --desktop --json
+
+# Or trigger a custom headless callback / webhook:
+kaggle-guard watch antigravity-<project>-<job> --detach `
+  --auto-output ./outputs/run1 `
+  --on-finish-cmd 'my-trigger --event {event_file} --state {state}' --json
+```
+
+When the kernel finishes (`COMPLETE`, `ERROR`, or `CANCELLED`), the watcher automatically downloads and SHA-256-verifies outputs (or runs structured `diagnose`), writes the atomic `event_file`, and triggers `--agent-callback` (`claude`, `codex`, `gemini`), `--on-finish-cmd`, or `--webhook`. Built-in agent callback prompts enforce the governance safety gate: automated wake-ups may summarize results, diagnose failures, and prepare fixes, but must not auto-push retries outside pre-approved bounds.
+
 ## First-Run Host Profiling (`doctor`)
 Whenever the plugin is attached to a new machine, the agent runs `kaggle_guard.py doctor` first. It automatically detects:
 - Whether the local machine is **CPU-only**, **Apple Silicon (MPS)**, **low-VRAM NVIDIA**, or **high-VRAM NVIDIA** (e.g. Ampere+ `sm_86` where `bfloat16`/`flash-attn` works locally but will fail on Kaggle T4 `sm_75`).
@@ -66,13 +82,12 @@ Whenever the plugin is attached to a new machine, the agent runs `kaggle_guard.p
 - `pyproject.toml` — Standard `src/` Python package (`kaggle-guard`, hatchling) with `[project.scripts]` (`kaggle-guard`, `kaggle-guard-mcp`), optional `legacy-yaml` extra, plus `ruff`, `pyright`, `pytest` config.
 - `src/kaggle_guard/` — Modular package: `cli.py`, `mcp_server.py`, `config.py`, `models.py`, `templates/` (packaged in wheel via `importlib.resources` with `SafeDrainGuard`), `backends/` (`CliBackend`, `ApiBackend`), `state/` (SQLite WAL + one-time YAML migration), `guards/` (`secrets` + optional `gitleaks`, `ast_check`, `policy`), `packaging/` (`bundler`), and `commands/` (`doctor`, `quota`, `preflight`, `diagnose`, `watch`, `kernel`, `dataset`, `index`, `setup`).
 - `skills/kaggle-t4-worker/scripts/kaggle_guard.py` — Thin backwards-compatible shim (~15 lines) delegating to `kaggle_guard.cli:main()`.
-- `setup.ps1` / `setup.sh` + `requirements.txt` — Cross-platform portable bootstrap (`kaggle==2.2.5`, `six==1.17.0`, `pyyaml`).
-- `rules/AGENTS.md` — Always-on governance rules (plain Markdown without frontmatter; first-run host profiling, 1-shot user approval, TPU ban, private-only, strict prefix allowlist including `*_sources`, timeout-aware `2.0h` reserve floor, honest failure reporting, secret hygiene).
+- `setup.ps1` / `setup.sh` — Cross-platform thin bootstrap shims (`uv tool install` + `kaggle-guard setup`; runtime dependencies are strictly `kaggle==2.2.5` and `six==1.17.0` in `pyproject.toml`, with optional `legacy-yaml` extra for migrating v1.1 YAML indices).
+- `rules/AGENTS.md` — Always-on governance rules (plain Markdown without frontmatter; first-run host profiling, 1-shot or 2-phase user approval, TPU ban, private-only, strict prefix allowlist including `*_sources`, timeout-aware `2.0h` reserve floor, honest failure reporting, secret hygiene, non-blocking monitoring & callback safety gate).
 - `skills/kaggle-t4-worker/SKILL.md` — Operational runbook for Antigravity.
-- `skills/kaggle-t4-worker/assets/` — Self-contained job templates (`job_gpu_t4.py`, `job_gpu_dual_t4_ddp.py`, `job_cpu.py`) with `SMOKE_MODE`, Dual T4 DDP/`device_map="balanced"`, checkpoint resume, pinned package installs, and `_run_result.json` receipts.
+- `skills/kaggle-t4-worker/assets/` — Self-contained job templates (`job_gpu_t4.py`, `job_gpu_dual_t4_ddp.py`, `job_cpu.py`) with `SMOKE_MODE`, `SafeDrainGuard`, Dual T4 DDP/`device_map="balanced"`, checkpoint resume, pinned package installs, and `_run_result.json` receipts (packaged in the wheel under `src/kaggle_guard/templates/`).
 - `skills/kaggle-t4-worker/references/kernel_conventions.md` — Host-to-Kaggle Dual T4 (`sm_75`) compatibility, pinning, smoke test, receipt schema, and multi-file packaging guide.
-- `skills/kaggle-t4-worker/scripts/kaggle_guard.py` — Code-enforced wrapper CLI around the official `kaggle` CLI (`doctor`, `preflight`, `bundle` with `.gitignore` & >512 KB versioned dataset overflow, `validate`, `push`, `status`, `diagnose`, `output`, streaming + Shannon-entropy secret scanning, symlink & sibling-import guards, reproducibility manifests).
-- `tests/` — `pytest` suite (`tests/unit/` for guards/bundler/SQLite WAL, `tests/contract/` shared across `CliBackend` & `ApiBackend`, plus end-to-end CLI & MCP tests using a fake Kaggle CLI shim).
+- `tests/` — `pytest` suite (`tests/unit/` for guards/bundler/SQLite WAL/watch, `tests/contract/` shared across `CliBackend` & `ApiBackend`, plus end-to-end CLI & MCP tests using a fake Kaggle CLI shim).
 - `.env` *(gitignored, generated by setup)* — Local non-secret paths/settings (username, `2.0h` reserve floor, host profile, virtual collection index).
 
 ## Running Dev Checks Locally

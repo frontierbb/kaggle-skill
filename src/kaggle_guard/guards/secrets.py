@@ -30,7 +30,55 @@ FORBIDDEN_DATASET_FILENAMES = {
     "token.json",
 }
 FORBIDDEN_DATASET_EXTS = {".pem", ".key", ".p12", ".pfx", ".jks"}
+BINARY_SKIP_EXTS = {
+    ".parquet",
+    ".feather",
+    ".arrow",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".webp",
+    ".bmp",
+    ".ico",
+    ".tiff",
+    ".tif",
+    ".mp4",
+    ".mov",
+    ".avi",
+    ".mkv",
+    ".wav",
+    ".mp3",
+    ".flac",
+    ".ogg",
+    ".safetensors",
+    ".onnx",
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".bin",
+    ".gguf",
+    ".npy",
+    ".npz",
+    ".h5",
+    ".hdf5",
+    ".pdf",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".so",
+    ".dll",
+    ".exe",
+    ".dylib",
+    ".pyc",
+    ".o",
+    ".a",
+}
 TAR_ARCHIVE_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
+MAX_SECRET_SCAN_BYTES = 50 * 1024 * 1024
+MAX_ARCHIVE_SCAN_BYTES = 100 * 1024 * 1024
+GITLEAKS_TIMEOUT_SEC = 120
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Kaggle API token (KGAT_)", re.compile(r"KGAT_[A-Za-z0-9_-]{10,}")),
@@ -154,24 +202,41 @@ def scan_text_chunk(text: str, label_prefix: str, active_token: str) -> None:
             )
 
 
+def _is_known_binary_ext(name: str) -> bool:
+    return Path(name).suffix.lower() in BINARY_SKIP_EXTS
+
+
 def scan_stream_for_secrets(
-    stream: io.BufferedIOBase | Any, label_prefix: str, active_token: str
-) -> None:
-    """Stream a file/member in overlapping chunks to catch secrets at any size."""
-    head = stream.read(BINARY_SNIFF_BYTES)
+    stream: io.BufferedIOBase | Any,
+    label_prefix: str,
+    active_token: str,
+    *,
+    max_bytes: int = MAX_SECRET_SCAN_BYTES,
+) -> int:
+    """Stream a file/member in overlapping chunks up to `max_bytes`."""
+    if max_bytes <= 0:
+        return 0
+    first_read = min(BINARY_SNIFF_BYTES, max_bytes)
+    head: bytes = stream.read(first_read)
     if not head:
-        return
+        return 0
+    bytes_read = len(head)
     if b"\x00" in head:
-        return
+        return bytes_read
     tail = b""
     chunk = head
     while chunk:
         buf = tail + chunk
         text = buf.decode("utf-8", errors="ignore")
         scan_text_chunk(text, label_prefix, active_token)
+        remaining = max_bytes - bytes_read
+        if remaining <= 0:
+            break
         overlap = max(SECRET_SCAN_OVERLAP_BYTES, len(active_token) + 16)
         tail = buf[-overlap:] if len(buf) > overlap else buf
-        chunk = stream.read(SECRET_SCAN_CHUNK_BYTES)
+        chunk = stream.read(min(SECRET_SCAN_CHUNK_BYTES, remaining))
+        bytes_read += len(chunk)
+    return bytes_read
 
 
 def _is_archive_path(path: Path) -> bool:
@@ -193,8 +258,15 @@ def _check_archive_member_name(archive_label: str, member_name: str) -> None:
         )
 
 
-def _scan_archive_for_secrets(path: Path, display_name: str, active_token: str) -> None:
+def _scan_archive_for_secrets(
+    path: Path,
+    display_name: str,
+    active_token: str,
+    *,
+    max_total_bytes: int = MAX_ARCHIVE_SCAN_BYTES,
+) -> None:
     low = path.name.lower()
+    remaining_budget = max_total_bytes
     try:
         if low.endswith(".zip"):
             with zipfile.ZipFile(path, "r") as zf:
@@ -202,12 +274,16 @@ def _scan_archive_for_secrets(path: Path, display_name: str, active_token: str) 
                     if info.is_dir():
                         continue
                     _check_archive_member_name(display_name, info.filename)
+                    if remaining_budget <= 0 or _is_known_binary_ext(info.filename):
+                        continue
                     with zf.open(info, "r") as member:
-                        scan_stream_for_secrets(
+                        consumed = scan_stream_for_secrets(
                             member,
                             f"{display_name}:{info.filename}",
                             active_token,
+                            max_bytes=min(MAX_SECRET_SCAN_BYTES, remaining_budget),
                         )
+                        remaining_budget = max(0, remaining_budget - consumed)
         elif low.endswith(TAR_ARCHIVE_SUFFIXES):
             with tarfile.open(path, "r:*") as tf:
                 for info in tf.getmembers():
@@ -219,14 +295,18 @@ def _scan_archive_for_secrets(path: Path, display_name: str, active_token: str) 
                             f"Forbidden non-regular member (symlink/device) in "
                             f"archive '{display_name}': {info.name}"
                         )
+                    if remaining_budget <= 0 or _is_known_binary_ext(info.name):
+                        continue
                     member = tf.extractfile(info)
                     if member is not None:
                         with member:
-                            scan_stream_for_secrets(
+                            consumed = scan_stream_for_secrets(
                                 member,
                                 f"{display_name}:{info.name}",
                                 active_token,
+                                max_bytes=min(MAX_SECRET_SCAN_BYTES, remaining_budget),
                             )
+                            remaining_budget = max(0, remaining_budget - consumed)
     except (zipfile.BadZipFile, tarfile.TarError, OSError) as exc:
         raise GuardBlocked(
             f"Cannot inspect archive '{display_name}' for secrets: {exc}"
@@ -234,7 +314,10 @@ def _scan_archive_for_secrets(path: Path, display_name: str, active_token: str) 
 
 
 def scan_dir_with_optional_gitleaks(
-    target_path: Path, *, required: bool = False
+    target_path: Path,
+    *,
+    required: bool = False,
+    timeout_sec: int = GITLEAKS_TIMEOUT_SEC,
 ) -> None:
     """Run `gitleaks detect` once over `target_path` when enabled via flag or env."""
     env_enabled = os.environ.get("KAGGLE_GUARD_USE_GITLEAKS", "").strip() == "1"
@@ -248,14 +331,29 @@ def scan_dir_with_optional_gitleaks(
                 "on PATH. Install gitleaks or omit --gitleaks."
             )
         return
-    res = subprocess.run(
-        [exe, "detect", "--no-git", "--source", str(target_path), "--exit-code", "1"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            [
+                exe,
+                "detect",
+                "--no-git",
+                "--source",
+                str(target_path),
+                "--exit-code",
+                "1",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GuardBlocked(
+            f"gitleaks timed out after {timeout_sec}s scanning '{target_path}'."
+        ) from exc
     if res.returncode != 0:
         raise GuardBlocked(
             f"gitleaks detected a potential secret in '{target_path}'. "
@@ -272,6 +370,8 @@ def scan_file_for_secrets(
         return
     if _is_archive_path(path):
         _scan_archive_for_secrets(path, label, active_token)
+        return
+    if _is_known_binary_ext(path.name):
         return
     try:
         with path.open("rb") as fh:

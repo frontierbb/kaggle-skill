@@ -5,10 +5,12 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any, cast
 
 YAML_IMPORT_MARKER_VERSION = 1001
+_WARNED_YAML_PATHS: set[Path] = set()
 
 
 def maybe_import_legacy_yaml(
@@ -27,11 +29,29 @@ def maybe_import_legacy_yaml(
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
+        resolved = yaml_path.resolve()
+        if resolved not in _WARNED_YAML_PATHS:
+            _WARNED_YAML_PATHS.add(resolved)
+            print(
+                f"[WARN] Legacy index '{resolved}' exists but PyYAML is not "
+                "installed, so legacy runs/datasets were not migrated to SQLite. "
+                "Install the optional extra to migrate: "
+                "uv tool install --force 'kaggle-guard[legacy-yaml]'",
+                file=sys.stderr,
+            )
         return 0
 
     try:
         raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        resolved = yaml_path.resolve()
+        if resolved not in _WARNED_YAML_PATHS:
+            _WARNED_YAML_PATHS.add(resolved)
+            print(
+                f"[WARN] Failed to parse legacy index '{resolved}': {exc}. "
+                "Legacy runs/datasets were not migrated to SQLite.",
+                file=sys.stderr,
+            )
         return 0
 
     if not isinstance(raw, dict):

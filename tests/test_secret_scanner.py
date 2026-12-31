@@ -193,3 +193,49 @@ def test_shannon_entropy_catches_unknown_prefix_secrets_without_false_positives(
         )
         == 0
     )
+
+
+def test_secret_scanner_skips_binary_exts_bounds_stream_and_gitleaks_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import subprocess
+    import zipfile
+
+    from kaggle_guard.config import GuardBlocked
+    from kaggle_guard.guards import secrets as sec_mod
+
+    # 1. Known binary ML/media extensions are skipped without reading gigabytes.
+    bin_file = tmp_path / "weights.safetensors"
+    bin_file.write_text(
+        "KGAT_FAKE_TOKEN_INSIDE_BINARY_EXT_1234567890", encoding="utf-8"
+    )
+    sec_mod.scan_file_for_secrets(
+        bin_file, "KGAT_FAKE_TOKEN_INSIDE_BINARY_EXT_1234567890"
+    )
+
+    # 2. Stream scanner enforces max_bytes bound cleanly.
+    stream = io.BytesIO(b"a" * 2048 + b"KGAT_LATE_TOKEN_1234567890")
+    consumed = sec_mod.scan_stream_for_secrets(stream, "big.jsonl", "", max_bytes=512)
+    assert consumed == 512
+
+    # 3. Archive scanner enforces total byte budget while still checking member names.
+    zpath = tmp_path / "bounded.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("a.txt", "x" * 1024)
+        zf.writestr(".env", "SECRET=1")
+    with pytest.raises(GuardBlocked, match="sensitive filename"):
+        sec_mod._scan_archive_for_secrets(zpath, "bounded.zip", "", max_total_bytes=128)
+
+    # 4. gitleaks invocation enforces timeout and raises GuardBlocked on expiry.
+    monkeypatch.setattr(sec_mod.shutil, "which", lambda _exe: "/usr/bin/gitleaks")
+
+    def fake_timeout(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs.get("timeout") == 15
+        assert kwargs.get("stdin") == subprocess.DEVNULL
+        raise subprocess.TimeoutExpired(cmd="gitleaks", timeout=15)
+
+    monkeypatch.setattr(sec_mod.subprocess, "run", fake_timeout)
+    with pytest.raises(GuardBlocked, match="timed out"):
+        sec_mod.scan_dir_with_optional_gitleaks(tmp_path, required=True, timeout_sec=15)

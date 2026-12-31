@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import sqlite3
+from collections.abc import Generator
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -69,16 +71,20 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
 """
 
 
-def connect_db(db_path: Path) -> sqlite3.Connection:
-    """Open SQLite database in WAL mode and apply pending schema migrations."""
+@contextlib.contextmanager
+def connect_db(db_path: Path) -> Generator[sqlite3.Connection, None, None]:
+    """Open SQLite DB in WAL mode, run migrations, and always close on exit."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    _apply_migrations(conn)
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        _apply_migrations(conn)
+        yield conn
+    finally:
+        conn.close()
 
 
 def _apply_migrations(conn: sqlite3.Connection) -> None:

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
+import sqlite3
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -29,11 +32,12 @@ class StateRepository:
         self.legacy_yaml_path = legacy_yaml_path
         self.username = username
 
-    def _open(self) -> Any:
-        conn = connect_db(self.db_path)
-        if self.legacy_yaml_path is not None:
-            maybe_import_legacy_yaml(conn, self.legacy_yaml_path, self.username)
-        return conn
+    @contextlib.contextmanager
+    def _open(self) -> Generator[sqlite3.Connection, None, None]:
+        with connect_db(self.db_path) as conn:
+            if self.legacy_yaml_path is not None:
+                maybe_import_legacy_yaml(conn, self.legacy_yaml_path, self.username)
+            yield conn
 
     def _ensure_collection(
         self, conn: Any, project: str, workspace_path: str = ""

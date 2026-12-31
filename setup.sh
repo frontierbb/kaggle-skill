@@ -13,9 +13,18 @@ RESERVE_HOURS="${KAGGLE_GPU_RESERVE_HOURS:-2.0}"
 echo "=== kaggle-guard setup (Linux/macOS) ==="
 
 USE_UV_TOOL=0
+UV_BIN=""
 if command -v uv >/dev/null 2>&1; then
+  UV_BIN="$(command -v uv)"
+elif [[ -x "${HOME}/.local/bin/uv" ]]; then
+  UV_BIN="${HOME}/.local/bin/uv"
+elif [[ -x "${HOME}/.cargo/bin/uv" ]]; then
+  UV_BIN="${HOME}/.cargo/bin/uv"
+fi
+
+if [[ -n "${UV_BIN}" ]]; then
   echo "[1/3] Installing kaggle-guard via uv tool install..."
-  uv tool install --force "${PLUGIN_ROOT}"
+  "${UV_BIN}" tool install --force "${PLUGIN_ROOT}"
   USE_UV_TOOL=1
 elif command -v python3 >/dev/null 2>&1; then
   echo "[1/3] Installing kaggle-guard into fallback venv -> ${VENV_DIR}"
@@ -29,9 +38,22 @@ else
   exit 1
 fi
 
+GUARD_BIN=""
+if [[ "${USE_UV_TOOL}" -eq 1 ]]; then
+  if command -v kaggle-guard >/dev/null 2>&1; then
+    GUARD_BIN="$(command -v kaggle-guard)"
+  elif [[ -x "${HOME}/.local/bin/kaggle-guard" ]]; then
+    GUARD_BIN="${HOME}/.local/bin/kaggle-guard"
+  fi
+fi
+
 run_guard() {
   if [[ "${USE_UV_TOOL}" -eq 1 ]]; then
-    kaggle-guard "$@"
+    if [[ -n "${GUARD_BIN}" ]]; then
+      "${GUARD_BIN}" "$@"
+    else
+      "${UV_BIN}" tool run --from "${PLUGIN_ROOT}" kaggle-guard "$@"
+    fi
   else
     "${VENV_PY}" "${GUARD_SHIM}" "$@"
   fi

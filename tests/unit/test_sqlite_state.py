@@ -15,10 +15,12 @@ from kaggle_guard.state.repository import StateRepository
 
 def test_sqlite_db_uses_wal_mode_and_records_crud_and_quota(tmp_path: Path) -> None:
     db_path = tmp_path / "state.db"
-    conn = connect_db(db_path)
-    mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
-    conn.close()
+    with connect_db(db_path) as conn:
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
     assert str(mode).lower() == "wal"
+    # Connection must be closed on exit to prevent FD / Windows WAL lock leaks.
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1;")
 
     repo = StateRepository(db_path=db_path, username="testuser")
     coll = repo.upsert_run(
@@ -104,6 +106,35 @@ def test_one_time_legacy_yaml_migration(tmp_path: Path) -> None:
     ).fetchall()
     conn.close()
     assert len(rows) == 1
+
+
+def test_legacy_yaml_missing_pyyaml_emits_clear_stderr_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import builtins
+
+    from kaggle_guard.state import yaml_import
+
+    yaml_path = tmp_path / "antigravity_collections.yaml"
+    yaml_path.write_text("collections: {}\n", encoding="utf-8")
+    yaml_import._WARNED_YAML_PATHS.clear()
+
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "yaml":
+            raise ImportError("No module named 'yaml'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with connect_db(tmp_path / "warn.db") as conn:
+        count = yaml_import.maybe_import_legacy_yaml(conn, yaml_path, "testuser")
+    assert count == 0
+    err = capsys.readouterr().err
+    assert "PyYAML is not installed" in err
+    assert "legacy-yaml" in err
 
 
 def test_templates_load_via_importlib_resources() -> None:

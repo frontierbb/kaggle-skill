@@ -25,10 +25,11 @@ if (-not $uvCmd -and (Test-Path (Join-Path $env:USERPROFILE ".local\bin\uv.exe")
 }
 
 $UseUvTool = $false
+$UvBin = ""
 if ($uvCmd) {
-    $uvPath = if ($uvCmd -is [string]) { $uvCmd } else { $uvCmd.Source }
+    $UvBin = if ($uvCmd -is [string]) { $uvCmd } else { $uvCmd.Source }
     Write-Host "[1/3] Installing kaggle-guard via uv tool install..."
-    & $uvPath tool install --force $PluginRoot
+    & $UvBin tool install --force $PluginRoot
     if ($LASTEXITCODE -ne 0) { throw "uv tool install failed." }
     $UseUvTool = $true
 } else {
@@ -46,9 +47,24 @@ if ($uvCmd) {
     if ($LASTEXITCODE -ne 0) { throw "pip install failed." }
 }
 
+$GuardBin = ""
+if ($UseUvTool) {
+    $kgCmd = Get-Command kaggle-guard -ErrorAction SilentlyContinue
+    $localKg = Join-Path $env:USERPROFILE ".local\bin\kaggle-guard.exe"
+    if ($kgCmd) {
+        $GuardBin = $kgCmd.Source
+    } elseif (Test-Path $localKg) {
+        $GuardBin = $localKg
+    }
+}
+
 function Invoke-Guard([string[]]$GuardArgs) {
     if ($UseUvTool) {
-        & kaggle-guard @GuardArgs
+        if ($GuardBin) {
+            & $GuardBin @GuardArgs
+        } else {
+            & $UvBin tool run --from $PluginRoot kaggle-guard @GuardArgs
+        }
     } else {
         & $VenvPy $GuardShim @GuardArgs
     }

@@ -1,0 +1,120 @@
+---
+name: kaggle-t4-worker
+description: Portable cross-platform skill to offload heavy ML inference, training, data science, or benchmarking jobs from any machine to Kaggle Dual T4 (NvidiaTeslaT4) via a hard-enforced local wrapper CLI (`kaggle_guard.py`) with first-run host profiling, per-project isolation, TPU ban, timeout-aware 2.0h quota reserve guard, data-source approval, multi-file bundling, failure receipts, and Virtual Collections.
+---
+
+# Kaggle Dual T4 Worker (Runbook)
+
+Portable, cross-project skill (works on Windows, Linux, and macOS from **any** workspace without installing packages globally or into the target project). Always invoke the isolated CLI:
+
+**Windows (PowerShell):**
+```powershell
+$KG = "$env:USERPROFILE\.kaggle\antigravity-venv\Scripts\python.exe"
+$GUARD = "$env:USERPROFILE\.gemini\config\plugins\kaggle-t4-worker\skills\kaggle-t4-worker\scripts\kaggle_guard.py"
+& $KG $GUARD <command>
+```
+
+**Linux / macOS (Bash):**
+```bash
+KG="${HOME}/.kaggle/antigravity-venv/bin/python"
+GUARD="${HOME}/.gemini/config/plugins/kaggle-t4-worker/skills/kaggle-t4-worker/scripts/kaggle_guard.py"
+"${KG}" "${GUARD}" <command>
+```
+
+> Auth token lives strictly at `~/.kaggle/access_token` (referenced via local gitignored `.env`). **Never** read, print, commit, or embed the token. Never call raw `kaggle kernels push`, `kaggle datasets create`, or any delete command.
+
+---
+
+## 1. Mandatory Workflow (Every Kaggle Job)
+
+### Step 0 — First-Run Host Profiling & Auto-Compatibility (`doctor`)
+Whenever the plugin is used on a machine for the first time (or `~/.kaggle/antigravity_host_profile.json` does not exist yet), run `doctor`:
+```powershell
+& $KG $GUARD doctor --json
+```
+- If `setup.ready` is `false`, guide the user to run `setup.ps1` (Windows) or `setup.sh` (Linux/macOS) before attempting Kaggle API calls.
+- Automatically apply the `compatibility` recommendations:
+  - **`dtype_drift_risk == true`** (e.g., local Ampere+ NVIDIA GPU or Apple Silicon MPS): never hardcode `bfloat16`/`flash-attn`; select `float16` + `sdpa` for Kaggle Dual T4 (`sm_75`).
+  - **`local_tier == "cpu-only"`**: run short-timeout smoke tests directly on Kaggle rather than trying to run GPU smoke tests locally.
+  - **`kaggle_uv_python` drift**: use `--requirements` (Tier 1, keeps Kaggle PyTorch+CUDA) by default, or an isolated `/tmp` `uv` venv matching local Python (Tier 2) if dependencies conflict with Kaggle's Python.
+
+### Step A — Check Quota & Resolve Sources
+1. Run `kaggle_guard.py quota` to inspect remaining weekly GPU hours against the **hard minimum `2.0h` reserve buffer**.
+2. Source hierarchy for **every** model or dataset:
+   - **Priority 1 — HuggingFace / GitHub:** Search HuggingFace Hub and GitHub first. Verify the **license** and pin exact commit SHA / model revision.
+   - **Priority 2 — Fallback (only if unavailable on HF/GitHub):** Stop and report to the user, then ask whether to use a **public/approved Kaggle Dataset** (`dataset_sources`), a **Kaggle Competition** (`competition_sources`), or **local data** (uploaded as a **private** dataset `antigravity-<project>-data-<name>`).
+   - **Never** mount personal own-account notebooks/datasets/models outside the `antigravity-` prefix (blocked by `kaggle_guard.py`).
+
+### Step B — One-Shot Preflight Approval (HARD STOP before `push` / `dataset-create`)
+Send **one concise block** and wait for the user's explicit confirmation:
+- **Task & est. runtime:** What runs + smoke vs full + expected minutes + `--timeout` value.
+- **Quota:** `<remaining>h / <total>h` GPU, projected after timeout `<rem - timeout>h` vs reserve `2.0h` (resets `<refreshAt>`). If `< 2.0h`, warn loudly and ask whether to authorize `--allow-below-reserve`.
+- **Target & Virtual Collection:** `<kaggle-username>/antigravity-<project>-<job>` (≤ 50 chars, `private`, `NvidiaTeslaT4`, `TPU=off`) → collection `antigravity-<project>`.
+- **Data / Model Sources:** Exact repo/URL/ID + pinned revision/commit + license + any local upload size.
+
+### Step C — Scaffold (or Bundle), Validate, Smoke Run, Push
+Every project-scoped command requires an **explicit `--project <project-lowercase>`** (no silent cwd fallback).
+
+```powershell
+# Option 1: Single-file starter from assets/ (includes T4 guard, SMOKE_MODE, _run_result.json)
+& $KG $GUARD init --project <project-lowercase> --job <short-job> --dir <job_dir>
+
+# Option 2: Multi-file Python project (<= 512 KB compressed -> deterministic self-contained run.py)
+& $KG $GUARD bundle --project <project-lowercase> --job <short-job> `
+  --src <src_dir> --entry pkg/main.py --dir <job_dir>
+
+# Offline validate (prefix, collision, *_sources, CPU/T4 shape, symlinks, sibling imports, streaming secret scan)
+& $KG $GUARD validate --dir <job_dir> --project <project-lowercase>
+
+# Dry-run with live quota check (projected = remaining - timeout)
+& $KG $GUARD push --dir <job_dir> --project <project-lowercase> --timeout 600 --dry-run
+
+# After user approves, push (writes run-manifest.json + updates Virtual Collection index)
+& $KG $GUARD push --dir <job_dir> --project <project-lowercase> --timeout 600 `
+  --purpose "<1-line summary>" --source "hf:<org/repo>@<rev>"
+```
+
+Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout`) before launching the full run.
+
+### Step D — Wait Without Polling, Verify Status, Download & Report Honestly
+- **Never** poll in a shell `sleep` loop. Use the `schedule` tool (one-shot timer matching estimated runtime).
+- Check progress & download:
+  ```powershell
+  & $KG $GUARD status antigravity-<project>-<job> --with-quota
+  & $KG $GUARD logs antigravity-<project>-<job> --tail 120
+  & $KG $GUARD files antigravity-<project>-<job>
+  & $KG $GUARD output antigravity-<project>-<job> --out <local_output_dir>
+  ```
+- **Failure transparency:**
+  - `status` exits **`3`** on `ERROR` or `CANCELLED` (not `0`).
+  - `output` checks kernel status first and refuses to download non-`COMPLETE` runs unless `--allow-failed` is passed explicitly.
+  - When `_run_result.json` is present, `output` verifies `status == "ok"` and every output file's existence, `size_bytes`, and `sha256` (exits `3` on mismatch/error).
+
+---
+
+## 2. Command Quick Reference
+
+| Command | Purpose |
+| :--- | :--- |
+| `doctor [--json] [--no-save]` | Inspect local OS/CPU/RAM/GPU/Python & setup readiness; save host-to-Kaggle compatibility profile. |
+| `quota [--json]` | Weekly GPU/TPU quota vs `2.0h` minimum reserve buffer. |
+| `init --project P --job J [--dir D] [--cpu-only] [--requirements F] [--allow-torch-override] [--kernel-source ...] [--dataset-source ...] [--model-source ...]` | Scaffold `kernel-metadata.json` + starter script from `assets/` (with optional pinned packages). |
+| `bundle --project P --job J --src S --entry E [--dir D] [--cpu-only] [--requirements F] [--allow-torch-override]` | Deterministically bundle a multi-file Python project into self-contained `run.py` with SHA-256 check, env snapshot & receipt. |
+| `validate --project P --dir D [--cpu-only]` | Offline invariant, `*_sources`, symlink, sibling-import AST, and streaming secret check (`0` PASS, `2` BLOCKED). |
+| `push --project P --dir D --timeout S [--dry-run] [--no-run] [--allow-below-reserve]` | Validate, enforce `remaining - timeout >= reserve`, push Dual T4, write `run-manifest.json`, update index. |
+| `list (--project P \| --all-antigravity) [--include-legacy]` | List only `antigravity-*` kernels (personal notebooks hidden). |
+| `status <slug> [--with-quota] [--json]` | Check status (`0` COMPLETE/RUNNING/QUEUED, `3` ERROR/CANCELLED, `1` UNKNOWN/CLI error). |
+| `logs <slug> [--tail 120]` | Print latest execution logs (never streams/blocks). |
+| `files <slug>` | List output files produced by latest run. |
+| `output <slug> --out <dir> [--allow-failed]` | Verify `COMPLETE` status, download outputs, and validate `_run_result.json` SHA-256 integrity. |
+| `dataset-init --project P --name N --dir D` | Create `dataset-metadata.json` (`antigravity-<P>-data-<N>`, ≤ 50 chars). |
+| `dataset-create --project P --dir D [--dry-run]` | Symlink/archive/streaming secret-scan & upload a **private** dataset (`-r zip`). |
+| `dataset-version --project P --dir D -m "note" [--dry-run]` | Push a new version of an existing private dataset. |
+| `index [--project P] [--json]` | Show Virtual Collections (`~/.kaggle/antigravity_collections.yaml`) + Web UI pin URLs. |
+| `register --project P --slug S [--legacy] [--purpose "..."]` | Record an existing `antigravity-*` kernel in the Virtual Collection index. |
+
+---
+
+## 3. Supporting Files
+- Templates: `assets/job_gpu_t4.py`, `assets/job_cpu.py`
+- Kernel writing, Dual T4 `sm_75`, host compatibility, receipt schema, and multi-file packaging guide: [references/kernel_conventions.md](references/kernel_conventions.md)

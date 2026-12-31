@@ -137,3 +137,59 @@ def test_blocks_symlinks_in_job_and_dataset_dirs(
         )
         == 2
     )
+
+
+def test_shannon_entropy_catches_unknown_prefix_secrets_without_false_positives(
+    fake_env: dict[str, Any],
+) -> None:
+    # 1. High-entropy custom webhook/API secret without known prefix -> BLOCKED
+    ds_secret = fake_env["root"] / "ds-entropy-hit"
+    _init_ds(fake_env, ds_secret)
+    (ds_secret / "config.yaml").write_text(
+        'custom_api_key: "9fK3mP8xQ2vL7nR4tY6wZ1cB5dH0jA8e"\n',
+        encoding="utf-8",
+    )
+    assert (
+        fake_env["run_cli"](
+            [
+                "dataset-create",
+                "--project",
+                "demo",
+                "--dir",
+                str(ds_secret),
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+
+    # 2. High-entropy 32-char random hex assigned to secret key -> BLOCKED
+    ds_hex = fake_env["root"] / "ds-entropy-hex"
+    _init_ds(fake_env, ds_hex)
+    (ds_hex / "settings.py").write_text(
+        'CLIENT_SECRET = "a8f3e2c91b4d70f6e5a2c8d1b3f4e7a9"\n',
+        encoding="utf-8",
+    )
+    assert (
+        fake_env["run_cli"](
+            ["dataset-create", "--project", "demo", "--dir", str(ds_hex), "--dry-run"]
+        )
+        == 2
+    )
+
+    # 3. Normal ML config (git SHA, placeholders, file paths, low-entropy) -> PASS
+    ds_ok = fake_env["root"] / "ds-entropy-clean"
+    _init_ds(fake_env, ds_ok)
+    (ds_ok / "config.py").write_text(
+        'MODEL_REVISION = "12fd25f77366fa6b3b4b768ec3050bf629380bac"\n'
+        'API_KEY = "your_api_key_placeholder_here"\n'
+        'TOKEN_FILE = "/home/user/.kaggle/access_token"\n'
+        'SECRET_LABEL = "super_long_readable_snake_case_label"\n',
+        encoding="utf-8",
+    )
+    assert (
+        fake_env["run_cli"](
+            ["dataset-create", "--project", "demo", "--dir", str(ds_ok), "--dry-run"]
+        )
+        == 0
+    )

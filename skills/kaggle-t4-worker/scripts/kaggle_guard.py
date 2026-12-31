@@ -34,6 +34,7 @@ import base64
 import csv
 import ctypes
 import datetime as dt
+import fnmatch
 import hashlib
 import io
 import json
@@ -445,6 +446,35 @@ SECRET_PATTERNS = [
     ("Private key block", re.compile(r"BEGIN (?:RSA |EC |DSA |OPENSSH |)PRIVATE KEY")),
 ]
 
+# High-entropy secret assignment detection (config/code files).
+SECRET_ASSIGN_RE = re.compile(
+    r"""(?:^|[\s,{])['"]?"""
+    r"""([A-Za-z0-9_.-]*(?:api[_-]?key|apikey|secret|token|password|passwd|pwd|"""
+    r"""access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?key|bearer)"""
+    r"""[A-Za-z0-9_.-]*)"""
+    r"""['"]?\s*[:=]\s*['"]?([A-Za-z0-9+/=._-]{20,128})['"]?""",
+    re.IGNORECASE,
+)
+HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]{24,}$")
+ENTROPY_PLACEHOLDER_SUBSTRS = (
+    "example",
+    "placeholder",
+    "changeme",
+    "your_",
+    "your-",
+    "dummy",
+    "sample",
+    "xxxx",
+    "000000",
+    "12345678",
+    "abcdef",
+    "localhost",
+    "http://",
+    "https://",
+)
+MIN_HEX_ENTROPY_BITS = 3.5
+MIN_GENERAL_ENTROPY_BITS = 4.0
+
 EXIT_OK = 0
 EXIT_ERR = 1
 EXIT_BLOCKED = 2
@@ -752,6 +782,39 @@ def _is_forbidden_filename(name: str) -> str | None:
     return None
 
 
+def _shannon_entropy(value: str) -> float:
+    """Compute Shannon entropy in bits per character for `value`."""
+    if not value:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in value:
+        counts[ch] = counts.get(ch, 0) + 1
+    length = float(len(value))
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+def _is_high_entropy_secret_value(value: str) -> tuple[bool, float]:
+    """Return `(is_suspicious, entropy)` for a candidate secret assignment value."""
+    low = value.lower()
+    if any(sub in low for sub in ENTROPY_PLACEHOLDER_SUBSTRS):
+        return False, 0.0
+    if value.startswith(("/", "./", "../", "~")) or "://" in value:
+        return False, 0.0
+    entropy = _shannon_entropy(value)
+    if HEX_ONLY_RE.match(value):
+        return entropy >= MIN_HEX_ENTROPY_BITS, entropy
+    has_lower = any(c.islower() for c in value)
+    has_upper = any(c.isupper() for c in value)
+    has_digit = any(c.isdigit() for c in value)
+    has_symbol = any(c in "+/=-_" for c in value)
+    alnum_classes = int(has_lower) + int(has_upper) + int(has_digit)
+    if alnum_classes < 2 and not (
+        alnum_classes >= 1 and has_symbol and len(value) >= 28
+    ):
+        return False, entropy
+    return entropy >= MIN_GENERAL_ENTROPY_BITS, entropy
+
+
 def _scan_text_chunk(text: str, label_prefix: str, active_token: str) -> None:
     if active_token and active_token in text:
         raise GuardBlocked(
@@ -763,6 +826,15 @@ def _scan_text_chunk(text: str, label_prefix: str, active_token: str) -> None:
             raise GuardBlocked(
                 f"Potential secret detected in '{label_prefix}' ({label}). "
                 "Remove it before uploading."
+            )
+    for m in SECRET_ASSIGN_RE.finditer(text):
+        key_name, val = m.group(1), m.group(2)
+        suspicious, entropy = _is_high_entropy_secret_value(val)
+        if suspicious:
+            raise GuardBlocked(
+                f"High-entropy secret detected in '{label_prefix}' for key "
+                f"'{key_name}' (Shannon entropy {entropy:.2f} bits/char). "
+                "Move secrets out of code/config before uploading."
             )
 
 
@@ -1493,12 +1565,27 @@ def _collect_git_context(cwd: Path) -> dict[str, Any]:
             encoding="utf-8",
             errors="replace",
         )
+        remote = subprocess.run(
+            [git_exe, "remote", "get-url", "origin"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        remote_url = remote.stdout.strip() if remote.returncode == 0 else None
+        # Strip embedded credentials from remote URLs before displaying.
+        if remote_url and "@" in remote_url and "://" in remote_url:
+            scheme, rest = remote_url.split("://", 1)
+            if "@" in rest.split("/", 1)[0]:
+                remote_url = f"{scheme}://{rest.split('@', 1)[1]}"
         return {
             "repo_root": top.stdout.strip(),
             "git_commit": commit.stdout.strip() if commit.returncode == 0 else None,
             "git_dirty": bool(status.stdout.strip())
             if status.returncode == 0
             else None,
+            "git_remote": remote_url,
         }
     except OSError:
         return {}
@@ -1602,51 +1689,187 @@ def _verify_run_receipt(out_dir: Path, allow_failed: bool) -> int:
     return EXIT_OK
 
 
-def _build_bundle_zip(src_dir: Path, active_token: str) -> tuple[bytes, list[str]]:
-    """Build a deterministic ZIP of `src_dir` after symlink and secret checks."""
+def _parse_gitignore_file(
+    gitignore_path: Path, base_rel: str
+) -> list[tuple[str, bool, bool, bool, str]]:
+    """Parse a `.gitignore` file into `(base_rel, negated, dir_only, anchored, pat)`."""
+    rules: list[tuple[str, bool, bool, bool, str]] = []
+    if not gitignore_path.is_file():
+        return rules
+    for raw in gitignore_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:].strip()
+            if not line:
+                continue
+        dir_only = line.endswith("/")
+        if dir_only:
+            line = line.rstrip("/")
+        anchored = line.startswith("/") or ("/" in line)
+        pattern = line.lstrip("/")
+        if pattern:
+            rules.append((base_rel, negated, dir_only, anchored, pattern))
+    return rules
+
+
+def _match_gitignore_pattern(
+    sub_rel: str, is_dir: bool, dir_only: bool, anchored: bool, pattern: str
+) -> bool:
+    if dir_only and not is_dir:
+        return False
+    if anchored:
+        if "**/" in pattern:
+            suffix_pat = pattern.split("**/", 1)[1]
+            if fnmatch.fnmatch(sub_rel, suffix_pat):
+                return True
+        return fnmatch.fnmatch(sub_rel, pattern)
+    return fnmatch.fnmatch(Path(sub_rel).name, pattern)
+
+
+def _is_gitignored(
+    rel_posix: str,
+    is_dir: bool,
+    rules: list[tuple[str, bool, bool, bool, str]],
+) -> bool:
+    """Evaluate ordered `.gitignore` rules (last matching rule wins)."""
+    ignored = False
+    for base_rel, negated, dir_only, anchored, pattern in rules:
+        if base_rel:
+            if rel_posix == base_rel or not rel_posix.startswith(base_rel + "/"):
+                continue
+            sub_rel = rel_posix[len(base_rel) + 1 :]
+        else:
+            sub_rel = rel_posix
+        if _match_gitignore_pattern(sub_rel, is_dir, dir_only, anchored, pattern):
+            ignored = not negated
+    return ignored
+
+
+def _build_versioned_dataset_slug(project: str, job: str, hash8: str) -> str:
+    """Build a <= 50-char private dataset slug with an 8-char bundle hash."""
+    prefix = f"antigravity-{project}-data-"
+    suffix = f"-{hash8}"
+    max_job_len = MAX_SLUG_LEN - len(prefix) - len(suffix)
+    if max_job_len < 1:
+        raise GuardBlocked(
+            f"Project '{project}' is too long to construct a versioned dataset slug "
+            f"(max {MAX_SLUG_LEN} chars)."
+        )
+    job_clean = sanitize_name(job)
+    if job_clean.startswith(f"antigravity-{project}-"):
+        job_clean = job_clean[len(f"antigravity-{project}-") :]
+    job_part = (job_clean[:max_job_len].rstrip("-")) or "src"
+    return build_dataset_slug(project, f"{job_part}{suffix}")
+
+
+def _build_bundle_zip(
+    src_dir: Path,
+    active_token: str,
+    *,
+    respect_gitignore: bool = True,
+    allow_oversized: bool = False,
+    project: str = "",
+    job: str = "",
+) -> tuple[bytes, list[str], list[tuple[str, int]]]:
+    """Build a deterministic ZIP of `src_dir` after ignore, symlink & secret checks."""
     if src_dir.is_symlink():
         raise GuardBlocked(f"Bundle source directory must not be a symlink: {src_dir}")
     src_root = src_dir.resolve()
     if not src_root.is_dir():
         raise GuardBlocked(f"Bundle source directory does not exist: {src_root}")
-    _assert_no_symlinks_in_tree(src_root, skip_dirs=BUNDLE_EXCLUDED_DIRS)
 
-    collected: list[tuple[str, Path]] = []
+    rules: list[tuple[str, bool, bool, bool, str]] = []
+    if respect_gitignore:
+        rules.extend(_parse_gitignore_file(src_root / ".gitignore", ""))
+
+    collected: list[tuple[str, Path, int]] = []
     for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in BUNDLE_EXCLUDED_DIRS)
         dp = Path(dirpath)
+        rel_dir = "" if dp == src_root else dp.relative_to(src_root).as_posix()
+        if respect_gitignore and rel_dir:
+            rules.extend(_parse_gitignore_file(dp / ".gitignore", rel_dir))
+
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in BUNDLE_EXCLUDED_DIRS:
+                continue
+            cand_dir = dp / d
+            cand_rel = f"{rel_dir}/{d}" if rel_dir else d
+            if respect_gitignore and _is_gitignored(cand_rel, True, rules):
+                continue
+            if cand_dir.is_symlink():
+                raise GuardBlocked(f"Symlink directory is forbidden: {cand_rel}")
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
         for fname in sorted(filenames):
+            if fname == ".gitignore":
+                continue
             fpath = dp / fname
             if fpath.suffix.lower() in BUNDLE_EXCLUDED_EXTS:
                 continue
             rel = fpath.relative_to(src_root).as_posix()
+            if respect_gitignore and _is_gitignored(rel, False, rules):
+                continue
+            if fpath.is_symlink():
+                raise GuardBlocked(f"Symlink file is forbidden: {rel}")
             reason = _is_forbidden_filename(fname)
             if reason:
                 raise GuardBlocked(
                     f"Forbidden {reason} inside bundle source dir: {rel}"
                 )
             _scan_file_for_secrets(fpath, active_token, display_name=rel)
-            collected.append((rel, fpath))
+            collected.append((rel, fpath, fpath.stat().st_size))
 
     if not collected:
         raise GuardBlocked(f"No files found to bundle inside {src_root}.")
 
-    collected.sort(key=lambda pair: pair[0])
+    collected.sort(key=lambda item: item[0])
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for rel, fpath in collected:
+        for rel, fpath, _ in collected:
             zi = zipfile.ZipInfo(filename=rel, date_time=BUNDLE_FIXED_DT)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o644 << 16
             zf.writestr(zi, fpath.read_bytes())
     payload = buf.getvalue()
-    if len(payload) > MAX_BUNDLE_COMPRESSED_BYTES:
+    largest = sorted(
+        ((rel, sz) for rel, _, sz in collected), key=lambda p: p[1], reverse=True
+    )
+
+    if len(payload) > MAX_BUNDLE_COMPRESSED_BYTES and not allow_oversized:
+        hash8 = hashlib.sha256(payload).hexdigest()[:8]
+        top_str = ", ".join(f"{rel} ({sz / 1024:.1f} KB)" for rel, sz in largest[:5])
+        ds_hint = (
+            _build_versioned_dataset_slug(project, job or "bundle", hash8)
+            if project
+            else f"antigravity-<project>-data-src-{hash8}"
+        )
+        git_ctx = _collect_git_context(src_root)
+        if git_ctx.get("git_commit"):
+            remote_str = git_ctx.get("git_remote") or "<public-repo-url>"
+            git_hint = (
+                f"Option 2 (public repo): git clone {remote_str} /tmp/repo && "
+                f"git -C /tmp/repo checkout {git_ctx['git_commit']}"
+            )
+        else:
+            git_hint = (
+                "Option 2 (public repo): git clone <repo-url> /tmp/repo && "
+                "git -C /tmp/repo checkout <pinned-commit-sha>"
+            )
         raise GuardBlocked(
             f"Compressed bundle is {len(payload)} bytes "
-            f"(max {MAX_BUNDLE_COMPRESSED_BYTES}). "
-            "For large code/data, use a pinned git clone or private Kaggle dataset."
+            f"(max {MAX_BUNDLE_COMPRESSED_BYTES} bytes / 512 KB). "
+            f"Largest files: {top_str}. "
+            f"Option 1 (private versioned dataset '{ds_hint}'): re-run `bundle` "
+            "with `--overflow-dataset-dir <ds_dir>` to stage the versioned private "
+            "dataset + lightweight run.py (then ask approval & run `dataset-create`). "
+            f"{git_hint}"
         )
-    return payload, [rel for rel, _ in collected]
+    return payload, [rel for rel, _, _ in collected], largest
 
 
 def _validate_bundle_entry(entry: str, included_files: list[str]) -> str:
@@ -1683,12 +1906,43 @@ def _render_bundle_runner(
     cpu_only: bool,
     pinned_packages: list[str] | None = None,
     resume_slug: str = "",
+    dataset_bundle: tuple[str, str] | None = None,
 ) -> str:
     norm_entry = entry.replace("\\", "/").lstrip("./")
     pkgs_json = json.dumps(pinned_packages or [])
-    b64_lines = "\n".join(
-        f'    "{payload_b64[i : i + 76]}"' for i in range(0, len(payload_b64), 76)
+    if dataset_bundle is not None:
+        ds_slug, ds_zip_name = dataset_bundle
+        payload_const = (
+            f'BUNDLE_DATASET_SLUG = "{ds_slug}"\n'
+            f'BUNDLE_ZIP_NAME = "{ds_zip_name}"\n'
+            'BUNDLE_B64 = ""'
+        )
+        load_raw_block = """
+def _load_bundle_bytes() -> bytes:
+    base = Path(
+        os.environ.get("AG_BUNDLE_DATASET_DIR", f"/kaggle/input/{BUNDLE_DATASET_SLUG}")
     )
+    zpath = base / BUNDLE_ZIP_NAME
+    if not zpath.is_file():
+        raise FileNotFoundError(
+            f"Mounted bundle archive not found: {zpath}. "
+            "Verify dataset_sources includes the private versioned bundle dataset."
+        )
+    return zpath.read_bytes()
+"""
+    else:
+        b64_lines = "\n".join(
+            f'    "{payload_b64[i : i + 76]}"' for i in range(0, len(payload_b64), 76)
+        )
+        payload_const = (
+            'BUNDLE_DATASET_SLUG = ""\n'
+            'BUNDLE_ZIP_NAME = ""\n'
+            f"BUNDLE_B64 = (\n{b64_lines}\n)"
+        )
+        load_raw_block = """
+def _load_bundle_bytes() -> bytes:
+    return base64.b64decode(BUNDLE_B64.encode("ascii"))
+"""
     gpu_block = (
         """
 def _check_hardware() -> dict[str, Any]:
@@ -1781,9 +2035,7 @@ SNAPSHOT_PACKAGES = (
 )
 OUTPUT_DIR = Path(os.environ.get("AG_OUTPUT_DIR", "/kaggle/working"))
 RECEIPT_PATH = OUTPUT_DIR / "{RECEIPT_FILENAME}"
-BUNDLE_B64 = (
-{b64_lines}
-)
+{payload_const}
 
 
 def _utc_now() -> str:
@@ -1861,8 +2113,10 @@ def _collect_outputs(
     return records
 
 
+{load_raw_block}
+
 def _extract_bundle() -> Path:
-    raw = base64.b64decode(BUNDLE_B64.encode("ascii"))
+    raw = _load_bundle_bytes()
     actual = hashlib.sha256(raw).hexdigest()
     if actual != BUNDLE_SHA256:
         raise RuntimeError(
@@ -2840,6 +3094,7 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         )
         if prev_ref not in kernel_sources:
             kernel_sources.append(prev_ref)
+    dataset_sources = list(args.dataset_source or [])
     meta = {
         "id": target_id,
         "title": slug,
@@ -2850,7 +3105,7 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "enable_gpu": not args.cpu_only,
         "enable_tpu": False,
         "enable_internet": not args.no_internet,
-        "dataset_sources": args.dataset_source or [],
+        "dataset_sources": dataset_sources,
         "competition_sources": args.competition_source or [],
         "kernel_sources": kernel_sources,
         "model_sources": args.model_source or [],
@@ -2868,10 +3123,46 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             allow_torch_override=args.allow_torch_override,
             active_token=active_tok,
         )
-    zip_bytes, included_files = _build_bundle_zip(src_dir, active_tok)
+    overflow_dir = (
+        Path(args.overflow_dataset_dir).resolve() if args.overflow_dataset_dir else None
+    )
+    zip_bytes, included_files, _ = _build_bundle_zip(
+        src_dir,
+        active_tok,
+        respect_gitignore=not args.no_gitignore,
+        allow_oversized=overflow_dir is not None,
+        project=project,
+        job=args.job,
+    )
     entry_kind = _validate_bundle_entry(args.entry, included_files)
     bundle_sha256 = hashlib.sha256(zip_bytes).hexdigest()
-    payload_b64 = base64.b64encode(zip_bytes).decode("ascii")
+
+    dataset_bundle: tuple[str, str] | None = None
+    staged_ds_slug = ""
+    if overflow_dir is not None:
+        hash8 = bundle_sha256[:8]
+        staged_ds_slug = _build_versioned_dataset_slug(project, args.job, hash8)
+        zip_name = f"bundle_{hash8}.zip"
+        overflow_dir.mkdir(parents=True, exist_ok=True)
+        ds_meta = {
+            "title": staged_ds_slug,
+            "id": f"{username}/{staged_ds_slug}",
+            "licenses": [{"name": "other"}],
+        }
+        (overflow_dir / "dataset-metadata.json").write_text(
+            json.dumps(ds_meta, indent=2) + "\n", encoding="utf-8"
+        )
+        (overflow_dir / zip_name).write_bytes(zip_bytes)
+        _validate_dataset_dir(overflow_dir, cfg, project)
+        ds_ref = f"{username}/{staged_ds_slug}"
+        if ds_ref not in meta["dataset_sources"]:
+            meta["dataset_sources"].append(ds_ref)
+        _validate_sources(meta, username)
+        dataset_bundle = (staged_ds_slug, zip_name)
+        payload_b64 = ""
+    else:
+        payload_b64 = base64.b64encode(zip_bytes).decode("ascii")
+
     runner_src = _render_bundle_runner(
         slug=slug,
         entry=args.entry,
@@ -2881,6 +3172,7 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         cpu_only=args.cpu_only,
         pinned_packages=pinned_packages,
         resume_slug=resume_slug,
+        dataset_bundle=dataset_bundle,
     )
 
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -2895,6 +3187,15 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         f"         files={len(included_files)} | zip={len(zip_bytes)} bytes | "
         f"bundle_sha256={bundle_sha256}"
     )
+    if overflow_dir is not None and staged_ds_slug:
+        print(
+            f"[OVERFLOW DATASET] Staged private versioned dataset "
+            f"'{username}/{staged_ds_slug}' -> {overflow_dir}"
+        )
+        print(
+            "                   After user approval, upload via: "
+            f"kaggle_guard.py dataset-create --project {project} --dir {overflow_dir}"
+        )
     if resume_slug:
         print(
             f"[RESUME] Mounted previous kernel output '{username}/{resume_slug}' "
@@ -3648,6 +3949,19 @@ def build_parser() -> argparse.ArgumentParser:
             "Mount a previous antigravity-* kernel's outputs in kernel_sources "
             "(/kaggle/input/<prev-slug>) to resume training from checkpoints."
         ),
+    )
+    p_b.add_argument(
+        "--overflow-dataset-dir",
+        default=None,
+        help=(
+            "Stage the versioned bundle archive into a private Kaggle Dataset "
+            "folder (when > 512 KB) and emit a lightweight dataset-backed run.py."
+        ),
+    )
+    p_b.add_argument(
+        "--no-gitignore",
+        action="store_true",
+        help="Do not filter bundle files using .gitignore rules.",
     )
     p_b.add_argument("--kernel-source", action="append", default=[])
     p_b.add_argument("--dataset-source", action="append", default=[])

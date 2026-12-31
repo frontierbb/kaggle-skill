@@ -108,9 +108,11 @@ Kaggle `kernels push` uploads **only `code_file`**. `kaggle_guard.py validate` b
    & $KG $GUARD bundle --project <p> --job <j> --src <src_dir> --entry pkg/main.py --dir <job_dir>
    ```
    Or target a callable: `--entry pkg.main:run`.
-   `bundle` excludes `.git`, `.venv`, caches, rejects symlinks and secrets (including inside archives and `.jsonl`), builds a deterministic ZIP, and emits a single self-contained `run.py` with `BUNDLE_SHA256` verification and `_run_result.json` receipt.
-2. **Large public/approved code repos:**
-   Clone at a pinned commit SHA into `/tmp/<repo>` inside a self-contained job script.
+   `bundle` respects `.gitignore` by default (pass `--no-gitignore` to override), excludes `.git`/`.venv`/caches, rejects symlinks and secrets (fixed token prefixes **plus Shannon entropy** on suspicious secret assignments in code/config, including inside archives and `.jsonl`), builds a deterministic ZIP, and emits a single self-contained `run.py` with `BUNDLE_SHA256` verification and `_run_result.json` receipt.
+2. **Oversized multi-file projects (> 512 KB compressed):**
+   `bundle` blocks inline embedding and automatically reports the top largest files plus two concrete options:
+   - **Private versioned Kaggle Dataset:** Re-run `bundle --overflow-dataset-dir <ds_dir>` to stage a hash-versioned private dataset (`antigravity-<p>-data-<job>-<hash8>`) containing `bundle_<hash8>.zip` plus a lightweight `run.py` that verifies `BUNDLE_SHA256` from `/kaggle/input/<ds_slug>/`. Upload via `dataset-create` only after explicit user approval.
+   - **Large public/approved code repos:** Clone at a pinned commit SHA into `/tmp/<repo>` inside a self-contained job script (exact remote URL & commit SHA are suggested automatically when `src_dir` is a git repo).
 3. **Large local files, weights, or datasets:**
    After explicit user approval, upload as a private dataset via `dataset-init` + `dataset-create` (`antigravity-<project>-data-<name>`).
 

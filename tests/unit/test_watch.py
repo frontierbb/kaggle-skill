@@ -186,3 +186,152 @@ def test_watch_blocks_personal_slug_bad_interval_and_bad_webhook(
             interval_sec=60,
             webhook_url="file:///etc/passwd",
         )
+
+    with pytest.raises(GuardBlocked, match="not both"):
+        watch_mod.watch_kernel(
+            cfg,
+            slug_arg="antigravity-demo-w3",
+            interval_sec=60,
+            on_finish_cmd="echo hi",
+            agent_callback="claude",
+        )
+
+    with pytest.raises(GuardBlocked, match="Unknown --agent-callback"):
+        watch_mod.watch_kernel(
+            cfg,
+            slug_arg="antigravity-demo-w3",
+            interval_sec=60,
+            agent_callback="unknown-agent",
+        )
+
+
+def test_watch_executes_on_finish_callback_with_env_and_placeholders(
+    fake_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    cfg = fake_env["config"].load_config()
+    fake_backend = _SequencedBackend(
+        [
+            BackendResult(
+                0,
+                'testuser/antigravity-demo-cb1 has status "KernelWorkerStatus.ERROR"',
+            ),
+        ],
+        logs_stdout="torch.cuda.OutOfMemoryError: CUDA out of memory\n",
+    )
+    monkeypatch.setattr(watch_mod, "get_backend", lambda _cfg: fake_backend)
+
+    # Real local python callback verifies placeholder expansion + KAGGLE_WATCH_* env.
+    marker = fake_env["root"] / "callback_marker.json"
+    cb_script = fake_env["root"] / "cb.py"
+    cb_script.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text(json.dumps({{\n"
+        "  'argv': sys.argv[1:],\n"
+        "  'slug': os.environ.get('KAGGLE_WATCH_SLUG'),\n"
+        "  'state': os.environ.get('KAGGLE_WATCH_STATE'),\n"
+        "  'code': os.environ.get('KAGGLE_WATCH_PRIMARY_CODE'),\n"
+        "  'event_file': os.environ.get('KAGGLE_WATCH_EVENT_FILE'),\n"
+        "}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    event_file = fake_env["root"] / "events" / "cb1.json"
+    cmd_tpl = (
+        f'"{sys.executable}" "{cb_script}" '
+        "{slug} {state} {primary_code} {event_file}"
+    )
+    rc, event = watch_mod.watch_kernel(
+        cfg,
+        slug_arg="antigravity-demo-cb1",
+        interval_sec=60,
+        event_file=event_file,
+        on_finish_cmd=cmd_tpl,
+        callback_cwd=fake_env["root"],
+        json_output=True,
+        sleep_fn=lambda _s: None,
+        clock_fn=lambda: 0.0,
+    )
+    assert rc == 3
+    assert event["callback_result"]["ok"] is True
+    assert event["callback_result"]["returncode"] == 0
+    recorded = json.loads(marker.read_text(encoding="utf-8"))
+    assert recorded["slug"] == "antigravity-demo-cb1"
+    assert recorded["state"] == "ERROR"
+    assert recorded["code"] == "CUDA_OOM"
+    assert recorded["argv"] == [
+        "antigravity-demo-cb1",
+        "ERROR",
+        "CUDA_OOM",
+        str(event_file.resolve()),
+    ]
+    # Event file is updated with callback_result for post-mortem inspection.
+    persisted = json.loads(event_file.read_text(encoding="utf-8"))
+    assert persisted["callback_result"]["ok"] is True
+
+
+def test_build_callback_argv_agent_preset_includes_safety_guard(
+    tmp_path: Path,
+) -> None:
+    event_file = tmp_path / "ev.json"
+    argv = watch_mod.build_callback_argv(
+        {
+            "id": "u/antigravity-demo-x",
+            "slug": "antigravity-demo-x",
+            "state": "COMPLETE",
+            "ok": True,
+            "output_dir": str(tmp_path / "out"),
+            "diagnosis": None,
+        },
+        event_file=event_file,
+        agent_callback="claude",
+    )
+    assert argv is not None
+    assert argv[:2] == ["claude", "-p"]
+    assert "antigravity-demo-x" in argv[2]
+    assert str(event_file.resolve()) in argv[2]
+    assert "Do NOT push a new Kaggle run automatically" in argv[2]
+
+
+def test_spawn_detached_watcher_does_not_pass_detach_and_sets_defaults(
+    fake_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = fake_env["config"].load_config()
+    watch_dir = fake_env["root"] / "watch_state"
+    monkeypatch.setenv("KAGGLE_WATCH_DIR", str(watch_dir))
+
+    spawned: dict[str, Any] = {}
+
+    class _FakeProc:
+        pid = 42424
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        spawned["cmd"] = cmd
+        spawned["kwargs"] = kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr(watch_mod.subprocess, "Popen", fake_popen)
+
+    rc, payload = watch_mod.spawn_detached_watcher(
+        cfg,
+        slug_arg="antigravity-demo-bg1",
+        interval_sec=120,
+        auto_output_dir=fake_env["root"] / "bg_out",
+        agent_callback="codex",
+        desktop=True,
+    )
+    assert rc == 0
+    assert payload["detached"] is True
+    assert payload["pid"] == 42424
+    assert payload["callback"] == "codex"
+    assert Path(payload["event_file"]).parent == watch_dir.resolve()
+    assert Path(payload["log_file"]).is_file()
+    assert "--detach" not in spawned["cmd"]
+    assert "--agent-callback" in spawned["cmd"]
+    assert "codex" in spawned["cmd"]
+    assert "--auto-output" in spawned["cmd"]
+    assert "--desktop" in spawned["cmd"]

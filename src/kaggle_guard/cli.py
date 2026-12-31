@@ -28,6 +28,8 @@ from kaggle_guard.commands.preflight import cmd_preflight
 from kaggle_guard.commands.quota import cmd_quota
 from kaggle_guard.commands.setup import cmd_setup
 from kaggle_guard.commands.watch import (
+    AGENT_CALLBACK_PRESETS,
+    DEFAULT_CALLBACK_TIMEOUT_SEC,
     DEFAULT_WATCH_INTERVAL_SEC,
     DEFAULT_WATCH_MAX_ERRORS,
     DEFAULT_WATCH_MAX_WAIT_SEC,
@@ -400,6 +402,50 @@ def build_parser() -> argparse.ArgumentParser:
         "--auto-output",
         default=None,
         help="Automatically download & verify outputs into this dir on COMPLETE.",
+    )
+    p_w.add_argument(
+        "--detach",
+        action="store_true",
+        help=(
+            "Spawn the watcher in a detached background process and exit "
+            "immediately (non-blocking for coding agents, 0 LLM tokens while waiting)."
+        ),
+    )
+    p_w.add_argument(
+        "--log-file",
+        default=None,
+        help=(
+            "Log file path for --detach mode "
+            "(default ~/.kaggle/antigravity_watch/<slug>.log)."
+        ),
+    )
+    p_w.add_argument(
+        "--on-finish-cmd",
+        default=None,
+        help=(
+            "Headless callback command to run on completion/failure "
+            "(supports {event_file}, {slug}, {state}, {output_dir}, {primary_code})."
+        ),
+    )
+    p_w.add_argument(
+        "--agent-callback",
+        default=None,
+        choices=sorted(AGENT_CALLBACK_PRESETS),
+        help=(
+            "Built-in headless agent wake-up preset (claude, codex, gemini) "
+            "with safety prompt forbidding unapproved re-pushes."
+        ),
+    )
+    p_w.add_argument(
+        "--callback-cwd",
+        default=None,
+        help="Working directory for --on-finish-cmd / --agent-callback (default: cwd).",
+    )
+    p_w.add_argument(
+        "--callback-timeout",
+        type=int,
+        default=DEFAULT_CALLBACK_TIMEOUT_SEC,
+        help="Timeout in seconds for finish callback execution (default 300).",
     )
     p_w.add_argument("--json", action="store_true")
 

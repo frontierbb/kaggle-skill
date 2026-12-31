@@ -23,6 +23,14 @@ from kaggle_guard.commands.kernel import (
 )
 from kaggle_guard.commands.preflight import cmd_preflight
 from kaggle_guard.commands.quota import cmd_quota
+from kaggle_guard.commands.watch import (
+    AGENT_CALLBACK_PRESETS,
+    DEFAULT_CALLBACK_TIMEOUT_SEC,
+    DEFAULT_WATCH_INTERVAL_SEC,
+    DEFAULT_WATCH_MAX_ERRORS,
+    DEFAULT_WATCH_MAX_WAIT_SEC,
+    cmd_watch,
+)
 from kaggle_guard.config import (
     DEFAULT_DIAGNOSE_TAIL_LINES,
     DEFAULT_FULL_TIMEOUT_BUFFER,
@@ -194,6 +202,55 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "kaggle_watch_start",
+        "description": (
+            "Spawn a non-blocking detached local background watcher (0 LLM tokens "
+            "while waiting) that polls Kaggle status, auto-downloads/verifies "
+            "outputs or diagnoses errors, writes event_file, and triggers an "
+            "optional headless agent callback or webhook."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["slug"],
+            "properties": {
+                "slug": {"type": "string"},
+                "interval": {
+                    "type": "integer",
+                    "minimum": 30,
+                    "default": DEFAULT_WATCH_INTERVAL_SEC,
+                },
+                "max_wait": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": DEFAULT_WATCH_MAX_WAIT_SEC,
+                },
+                "max_errors": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": DEFAULT_WATCH_MAX_ERRORS,
+                },
+                "desktop": {"type": "boolean", "default": False},
+                "webhook": {"type": "string"},
+                "event_file": {"type": "string"},
+                "log_file": {"type": "string"},
+                "auto_output_dir": {"type": "string"},
+                "no_diagnose": {"type": "boolean", "default": False},
+                "on_finish_cmd": {"type": "string"},
+                "agent_callback": {
+                    "type": "string",
+                    "enum": sorted(AGENT_CALLBACK_PRESETS),
+                },
+                "callback_cwd": {"type": "string"},
+                "callback_timeout": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": DEFAULT_CALLBACK_TIMEOUT_SEC,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -338,6 +395,31 @@ def call_mcp_tool(name: str, arguments: Any) -> dict[str, Any]:
             allow_failed=bool(args_map.get("allow_failed", False)),
         )
         rc, payload = _invoke_guard_handler(cmd_output, ns)
+    elif name == "kaggle_watch_start":
+        if not args_map.get("slug"):
+            return _error_tool_result("kaggle_watch_start requires 'slug'.")
+        # Always detach inside MCP so the stdio server never blocks on a kernel run.
+        ns = argparse.Namespace(
+            slug=str(args_map["slug"]),
+            interval=int(args_map.get("interval", DEFAULT_WATCH_INTERVAL_SEC)),
+            max_wait=int(args_map.get("max_wait", DEFAULT_WATCH_MAX_WAIT_SEC)),
+            max_errors=int(args_map.get("max_errors", DEFAULT_WATCH_MAX_ERRORS)),
+            desktop=bool(args_map.get("desktop", False)),
+            webhook=args_map.get("webhook"),
+            event_file=args_map.get("event_file"),
+            log_file=args_map.get("log_file"),
+            no_diagnose=bool(args_map.get("no_diagnose", False)),
+            auto_output=args_map.get("auto_output_dir"),
+            detach=True,
+            on_finish_cmd=args_map.get("on_finish_cmd"),
+            agent_callback=args_map.get("agent_callback"),
+            callback_cwd=args_map.get("callback_cwd"),
+            callback_timeout=int(
+                args_map.get("callback_timeout", DEFAULT_CALLBACK_TIMEOUT_SEC)
+            ),
+            json=True,
+        )
+        rc, payload = _invoke_guard_handler(cmd_watch, ns)
     else:
         return _error_tool_result(f"Unknown MCP tool: {name!r}")
 

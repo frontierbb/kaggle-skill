@@ -1,8 +1,14 @@
-"""`watch` command: lightweight local background watcher (0 LLM tokens).
+"""`watch` command: zero-LLM-token background watcher with event-driven agent callbacks.
 
 Polls `status` from the local machine every 2-3 minutes (default 150s) until a
 terminal state (`COMPLETE`, `ERROR`, `CANCELLED`) is reached — working even when
 the Kaggle kernel disables internet or is hard-killed by OOM/timeout.
+
+With `--detach`, agents spawn the watcher in a detached background process and
+exit their turn immediately (0 LLM tokens while waiting). On completion/failure,
+the watcher auto-downloads/verifies outputs or runs structured `diagnose`, writes
+an atomic `--event-file`, and wakes the agent via `--agent-callback`,
+`--on-finish-cmd`, or `--webhook`.
 """
 
 from __future__ import annotations
@@ -12,6 +18,7 @@ import datetime as dt
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,7 +47,30 @@ MIN_WATCH_INTERVAL_SEC = 30
 DEFAULT_WATCH_INTERVAL_SEC = 150
 DEFAULT_WATCH_MAX_WAIT_SEC = 45000
 DEFAULT_WATCH_MAX_ERRORS = 5
+DEFAULT_CALLBACK_TIMEOUT_SEC = 300
 TERMINAL_STATES = frozenset({"COMPLETE", "ERROR", "CANCELLED"})
+
+AGENT_CALLBACK_PRESETS: dict[str, tuple[str, ...]] = {
+    "claude": ("claude", "-p"),
+    "codex": ("codex", "exec"),
+    "gemini": ("gemini", "-p"),
+}
+
+CALLBACK_SAFETY_PROMPT = (
+    "Kaggle kernel {slug} finished with state={state} (ok={ok}, "
+    "primary_code={primary_code}). Read event JSON at {event_file} "
+    "(output_dir={output_dir}). Summarize verified results or prepare a fix "
+    "from the structured diagnosis. SAFETY: Do NOT push a new Kaggle run "
+    "automatically unless pre-approved by the user (e.g. 2-phase smoke->full "
+    "via `kaggle-guard preflight --from-smoke` exiting 0)."
+)
+
+
+def _default_watch_dir() -> Path:
+    override = os.environ.get("KAGGLE_WATCH_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".kaggle" / "antigravity_watch"
 
 
 def _validate_webhook_url(url: str) -> str:
@@ -50,6 +80,64 @@ def _validate_webhook_url(url: str) -> str:
             f"Invalid --webhook URL {url!r}: must be an http:// or https:// URL."
         )
     return url.strip()
+
+
+def _split_command_template(cmd: str) -> list[str]:
+    """Split a command template into argv tokens safely on Windows and POSIX."""
+    tokens = shlex.split(cmd, posix=(os.name != "nt"))
+    if os.name == "nt":
+        # `posix=False` preserves Windows backslashes but leaves outer quotes intact.
+        cleaned: list[str] = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in {'"', "'"}:
+                cleaned.append(tok[1:-1])
+            else:
+                cleaned.append(tok)
+        return cleaned
+    return tokens
+
+
+def _validate_watch_options(
+    *,
+    interval_sec: int,
+    max_wait_sec: int,
+    max_errors: int,
+    webhook_url: str | None,
+    on_finish_cmd: str | None,
+    agent_callback: str | None,
+    callback_timeout_sec: int,
+) -> tuple[str | None, str | None, str | None]:
+    if interval_sec < MIN_WATCH_INTERVAL_SEC:
+        raise GuardBlocked(
+            f"--interval must be >= {MIN_WATCH_INTERVAL_SEC}s to avoid rate-limiting "
+            f"(got {interval_sec}s)."
+        )
+    if max_wait_sec < 1:
+        raise GuardBlocked(f"--max-wait must be positive (got {max_wait_sec}s).")
+    if max_errors < 1:
+        raise GuardBlocked(f"--max-errors must be >= 1 (got {max_errors}).")
+    if callback_timeout_sec < 1:
+        raise GuardBlocked(
+            f"--callback-timeout must be positive (got {callback_timeout_sec}s)."
+        )
+
+    validated_webhook = _validate_webhook_url(webhook_url) if webhook_url else None
+    clean_cmd = on_finish_cmd.strip() if on_finish_cmd else None
+    clean_preset = agent_callback.strip().lower() if agent_callback else None
+
+    if clean_cmd and clean_preset:
+        raise GuardBlocked("Pass either --on-finish-cmd or --agent-callback, not both.")
+    if clean_preset and clean_preset not in AGENT_CALLBACK_PRESETS:
+        choices = ", ".join(sorted(AGENT_CALLBACK_PRESETS))
+        raise GuardBlocked(
+            f"Unknown --agent-callback {agent_callback!r} (allowed: {choices})."
+        )
+    if clean_cmd is not None:
+        tokens = _split_command_template(clean_cmd)
+        if not tokens:
+            raise GuardBlocked("--on-finish-cmd must not be empty.")
+
+    return validated_webhook, clean_cmd, clean_preset
 
 
 def send_webhook_notification(url: str, event: dict[str, Any]) -> bool:
@@ -120,6 +208,277 @@ def _write_event_file(path: Path, event: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _event_placeholders(
+    event: dict[str, Any], event_file: Path | None
+) -> dict[str, str]:
+    diag = event.get("diagnosis")
+    diag_map = cast(dict[str, Any], diag) if isinstance(diag, dict) else {}
+    return {
+        "id": str(event.get("id") or ""),
+        "slug": str(event.get("slug") or ""),
+        "state": str(event.get("state") or ""),
+        "ok": "true" if event.get("ok") else "false",
+        "event_file": str(event_file.resolve()) if event_file else "",
+        "output_dir": str(event.get("output_dir") or ""),
+        "primary_code": str(diag_map.get("primary_code") or ""),
+    }
+
+
+def build_callback_argv(
+    event: dict[str, Any],
+    *,
+    event_file: Path | None,
+    on_finish_cmd: str | None = None,
+    agent_callback: str | None = None,
+) -> list[str] | None:
+    """Build a shell-free argv list for the finish callback with safe expansion."""
+    ctx = _event_placeholders(event, event_file)
+    if agent_callback:
+        prefix = AGENT_CALLBACK_PRESETS[agent_callback]
+        prompt = CALLBACK_SAFETY_PROMPT
+        for key, val in ctx.items():
+            prompt = prompt.replace(f"{{{key}}}", val)
+        return [*prefix, prompt]
+    if on_finish_cmd:
+        raw_tokens = _split_command_template(on_finish_cmd)
+        argv: list[str] = []
+        for token in raw_tokens:
+            expanded = token
+            for key, val in ctx.items():
+                expanded = expanded.replace(f"{{{key}}}", val)
+            argv.append(expanded)
+        return argv
+    return None
+
+
+def run_finish_callback(
+    argv: list[str],
+    event: dict[str, Any],
+    *,
+    event_file: Path | None,
+    cwd: Path | None = None,
+    timeout_sec: int = DEFAULT_CALLBACK_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Invoke a headless agent or user callback command without shell injection."""
+    ctx = _event_placeholders(event, event_file)
+    env = os.environ.copy()
+    env.update(
+        {
+            "KAGGLE_WATCH_ID": ctx["id"],
+            "KAGGLE_WATCH_SLUG": ctx["slug"],
+            "KAGGLE_WATCH_STATE": ctx["state"],
+            "KAGGLE_WATCH_OK": ctx["ok"],
+            "KAGGLE_WATCH_EVENT_FILE": ctx["event_file"],
+            "KAGGLE_WATCH_OUTPUT_DIR": ctx["output_dir"],
+            "KAGGLE_WATCH_PRIMARY_CODE": ctx["primary_code"],
+        }
+    )
+    try:
+        res = subprocess.run(
+            argv,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        return {
+            "ok": res.returncode == 0,
+            "returncode": res.returncode,
+            "command": argv,
+            "stdout_tail": (res.stdout or "")[-400:].strip(),
+            "stderr_tail": (res.stderr or "")[-400:].strip(),
+            "error": None,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "returncode": None,
+            "command": argv,
+            "stdout_tail": "",
+            "stderr_tail": "",
+            "error": f"Callback timed out after {timeout_sec}s.",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "returncode": None,
+            "command": argv,
+            "stdout_tail": "",
+            "stderr_tail": "",
+            "error": str(exc),
+        }
+
+
+def _dispatch_notifications_and_callback(
+    event: dict[str, Any],
+    *,
+    event_file: Path | None,
+    desktop: bool,
+    webhook_url: str | None,
+    on_finish_cmd: str | None,
+    agent_callback: str | None,
+    callback_cwd: Path | None,
+    callback_timeout_sec: int,
+) -> None:
+    if event_file is not None:
+        _write_event_file(event_file, event)
+
+    diag = event.get("diagnosis")
+    diag_map = cast(dict[str, Any], diag) if isinstance(diag, dict) else {}
+    summary_code = (
+        f" ({diag_map['primary_code']})" if diag_map.get("primary_code") else ""
+    )
+    notify_title = f"Kaggle {event['state']}: {event['slug']}"
+    notify_msg = f"State={event['state']}{summary_code} after {event['elapsed_sec']}s."
+
+    if desktop:
+        event["desktop_notified"] = send_desktop_notification(notify_title, notify_msg)
+    if webhook_url:
+        event["webhook_notified"] = send_webhook_notification(webhook_url, event)
+
+    cb_argv = build_callback_argv(
+        event,
+        event_file=event_file,
+        on_finish_cmd=on_finish_cmd,
+        agent_callback=agent_callback,
+    )
+    if cb_argv is not None:
+        event["callback_result"] = run_finish_callback(
+            cb_argv,
+            event,
+            event_file=event_file,
+            cwd=callback_cwd,
+            timeout_sec=callback_timeout_sec,
+        )
+        # Update the event file so post-mortem inspection sees callback_result.
+        if event_file is not None:
+            _write_event_file(event_file, event)
+
+
+def spawn_detached_watcher(
+    cfg: dict[str, Any],
+    *,
+    slug_arg: str,
+    interval_sec: int = DEFAULT_WATCH_INTERVAL_SEC,
+    max_wait_sec: int = DEFAULT_WATCH_MAX_WAIT_SEC,
+    max_errors: int = DEFAULT_WATCH_MAX_ERRORS,
+    desktop: bool = False,
+    webhook_url: str | None = None,
+    event_file: Path | None = None,
+    log_file: Path | None = None,
+    auto_diagnose: bool = True,
+    auto_output_dir: Path | None = None,
+    on_finish_cmd: str | None = None,
+    agent_callback: str | None = None,
+    callback_cwd: Path | None = None,
+    callback_timeout_sec: int = DEFAULT_CALLBACK_TIMEOUT_SEC,
+) -> tuple[int, dict[str, Any]]:
+    """Spawn a detached background watcher process and return immediately."""
+    validated_webhook, clean_cmd, clean_preset = _validate_watch_options(
+        interval_sec=interval_sec,
+        max_wait_sec=max_wait_sec,
+        max_errors=max_errors,
+        webhook_url=webhook_url,
+        on_finish_cmd=on_finish_cmd,
+        agent_callback=agent_callback,
+        callback_timeout_sec=callback_timeout_sec,
+    )
+    username = require_username(cfg)
+    ref, slug = normalize_read_slug(slug_arg, username)
+
+    watch_dir = _default_watch_dir()
+    resolved_event = (
+        event_file.resolve()
+        if event_file is not None
+        else (watch_dir / f"{slug}.event.json").resolve()
+    )
+    resolved_log = (
+        log_file.resolve()
+        if log_file is not None
+        else (watch_dir / f"{slug}.log").resolve()
+    )
+    effective_cwd = (callback_cwd or Path.cwd()).resolve()
+
+    resolved_event.parent.mkdir(parents=True, exist_ok=True)
+    resolved_log.parent.mkdir(parents=True, exist_ok=True)
+
+    # Never pass --detach to the child process to prevent recursive spawning.
+    cmd: list[str] = [
+        sys.executable,
+        "-m",
+        "kaggle_guard.cli",
+        "watch",
+        slug,
+        "--interval",
+        str(interval_sec),
+        "--max-wait",
+        str(max_wait_sec),
+        "--max-errors",
+        str(max_errors),
+        "--event-file",
+        str(resolved_event),
+        "--callback-cwd",
+        str(effective_cwd),
+        "--callback-timeout",
+        str(callback_timeout_sec),
+        "--json",
+    ]
+    if desktop:
+        cmd.append("--desktop")
+    if validated_webhook:
+        cmd.extend(["--webhook", validated_webhook])
+    if not auto_diagnose:
+        cmd.append("--no-diagnose")
+    if auto_output_dir is not None:
+        cmd.extend(["--auto-output", str(auto_output_dir.resolve())])
+    if clean_cmd:
+        cmd.extend(["--on-finish-cmd", clean_cmd])
+    if clean_preset:
+        cmd.extend(["--agent-callback", clean_preset])
+
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "cwd": str(effective_cwd),
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    with resolved_log.open("a", encoding="utf-8") as log_fh:
+        started_iso = dt.datetime.now(dt.UTC).isoformat()
+        log_fh.write(f"\n=== detached watcher started {started_iso} ===\n")
+        log_fh.flush()
+        proc = subprocess.Popen(
+            cmd,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            **popen_kwargs,
+        )
+
+    payload: dict[str, Any] = {
+        "detached": True,
+        "pid": proc.pid,
+        "id": ref,
+        "slug": slug,
+        "interval_sec": interval_sec,
+        "max_wait_sec": max_wait_sec,
+        "event_file": str(resolved_event),
+        "log_file": str(resolved_log),
+        "auto_output_dir": str(auto_output_dir.resolve()) if auto_output_dir else None,
+        "callback": clean_preset or clean_cmd,
+        "callback_cwd": str(effective_cwd),
+        "webhook": validated_webhook,
+        "desktop": desktop,
+    }
+    return EXIT_OK, payload
+
+
 def watch_kernel(
     cfg: dict[str, Any],
     *,
@@ -132,22 +491,24 @@ def watch_kernel(
     event_file: Path | None = None,
     auto_diagnose: bool = True,
     auto_output_dir: Path | None = None,
+    on_finish_cmd: str | None = None,
+    agent_callback: str | None = None,
+    callback_cwd: Path | None = None,
+    callback_timeout_sec: int = DEFAULT_CALLBACK_TIMEOUT_SEC,
     json_output: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> tuple[int, dict[str, Any]]:
     """Poll kernel status until terminal state, then notify and optionally act."""
-    if interval_sec < MIN_WATCH_INTERVAL_SEC:
-        raise GuardBlocked(
-            f"--interval must be >= {MIN_WATCH_INTERVAL_SEC}s to avoid rate-limiting "
-            f"(got {interval_sec}s)."
-        )
-    if max_wait_sec < 1:
-        raise GuardBlocked(f"--max-wait must be positive (got {max_wait_sec}s).")
-    if max_errors < 1:
-        raise GuardBlocked(f"--max-errors must be >= 1 (got {max_errors}).")
-
-    validated_webhook = _validate_webhook_url(webhook_url) if webhook_url else None
+    validated_webhook, clean_cmd, clean_preset = _validate_watch_options(
+        interval_sec=interval_sec,
+        max_wait_sec=max_wait_sec,
+        max_errors=max_errors,
+        webhook_url=webhook_url,
+        on_finish_cmd=on_finish_cmd,
+        agent_callback=agent_callback,
+        callback_timeout_sec=callback_timeout_sec,
+    )
     username = require_username(cfg)
     ref, slug = normalize_read_slug(slug_arg, username)
     backend = get_backend(cfg)
@@ -173,7 +534,7 @@ def watch_kernel(
                     flush=True,
                 )
             if consecutive_errors >= max_errors:
-                event: dict[str, Any] = {
+                err_event: dict[str, Any] = {
                     "id": ref,
                     "slug": slug,
                     "state": "WATCH_ERROR",
@@ -187,9 +548,17 @@ def watch_kernel(
                         f"Exceeded {max_errors} consecutive status errors: {last_raw}"
                     ),
                 }
-                if event_file is not None:
-                    _write_event_file(event_file, event)
-                return EXIT_ERR, event
+                _dispatch_notifications_and_callback(
+                    err_event,
+                    event_file=event_file,
+                    desktop=desktop,
+                    webhook_url=validated_webhook,
+                    on_finish_cmd=clean_cmd,
+                    agent_callback=clean_preset,
+                    callback_cwd=callback_cwd,
+                    callback_timeout_sec=callback_timeout_sec,
+                )
+                return EXIT_ERR, err_event
         else:
             consecutive_errors = 0
             parsed = parse_kernel_status(res.stdout or res.stderr)
@@ -218,8 +587,16 @@ def watch_kernel(
                 ),
                 "error": f"Watcher reached --max-wait ({max_wait_sec}s).",
             }
-            if event_file is not None:
-                _write_event_file(event_file, timeout_event)
+            _dispatch_notifications_and_callback(
+                timeout_event,
+                event_file=event_file,
+                desktop=desktop,
+                webhook_url=validated_webhook,
+                on_finish_cmd=clean_cmd,
+                agent_callback=clean_preset,
+                callback_cwd=callback_cwd,
+                callback_timeout_sec=callback_timeout_sec,
+            )
             return EXIT_ERR, timeout_event
 
         remaining_wait = max_wait_sec - (clock_fn() - started_at)
@@ -255,7 +632,7 @@ def watch_kernel(
             if not output_verified:
                 exit_code = rc_ver
 
-    event = {
+    event: dict[str, Any] = {
         "id": ref,
         "slug": slug,
         "state": last_state,
@@ -274,26 +651,66 @@ def watch_kernel(
         ),
     }
 
-    if event_file is not None:
-        _write_event_file(event_file, event)
-
-    summary_code = (
-        f" ({diagnosis['primary_code']})"
-        if isinstance(diagnosis, dict) and diagnosis.get("primary_code")
-        else ""
+    _dispatch_notifications_and_callback(
+        event,
+        event_file=event_file,
+        desktop=desktop,
+        webhook_url=validated_webhook,
+        on_finish_cmd=clean_cmd,
+        agent_callback=clean_preset,
+        callback_cwd=callback_cwd,
+        callback_timeout_sec=callback_timeout_sec,
     )
-    notify_title = f"Kaggle {last_state}: {slug}"
-    notify_msg = f"State={last_state}{summary_code} after {elapsed_final}s."
-    if desktop:
-        event["desktop_notified"] = send_desktop_notification(notify_title, notify_msg)
-    if validated_webhook:
-        event["webhook_notified"] = send_webhook_notification(validated_webhook, event)
 
     return exit_code, event
 
 
 def cmd_watch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     """CLI handler for `kaggle-guard watch <slug>`."""
+    detach = bool(getattr(args, "detach", False))
+    log_file = Path(args.log_file) if getattr(args, "log_file", None) else None
+    event_file = Path(args.event_file) if args.event_file else None
+    auto_output_dir = Path(args.auto_output) if args.auto_output else None
+    on_finish_cmd = getattr(args, "on_finish_cmd", None)
+    agent_callback = getattr(args, "agent_callback", None)
+    callback_cwd = (
+        Path(args.callback_cwd) if getattr(args, "callback_cwd", None) else None
+    )
+    callback_timeout = int(
+        getattr(args, "callback_timeout", DEFAULT_CALLBACK_TIMEOUT_SEC)
+    )
+
+    if detach:
+        rc, payload = spawn_detached_watcher(
+            cfg,
+            slug_arg=args.slug,
+            interval_sec=args.interval,
+            max_wait_sec=args.max_wait,
+            max_errors=args.max_errors,
+            desktop=args.desktop,
+            webhook_url=args.webhook,
+            event_file=event_file,
+            log_file=log_file,
+            auto_diagnose=not args.no_diagnose,
+            auto_output_dir=auto_output_dir,
+            on_finish_cmd=on_finish_cmd,
+            agent_callback=agent_callback,
+            callback_cwd=callback_cwd,
+            callback_timeout_sec=callback_timeout,
+        )
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"[WATCH DETACHED] {payload['slug']} | pid={payload['pid']} "
+                f"| interval={payload['interval_sec']}s"
+            )
+            print(f"                 event_file: {payload['event_file']}")
+            print(f"                 log_file:   {payload['log_file']}")
+            if payload.get("callback"):
+                print(f"                 callback:   {payload['callback']}")
+        return rc
+
     try:
         rc, event = watch_kernel(
             cfg,
@@ -303,9 +720,13 @@ def cmd_watch(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             max_errors=args.max_errors,
             desktop=args.desktop,
             webhook_url=args.webhook,
-            event_file=Path(args.event_file) if args.event_file else None,
+            event_file=event_file,
             auto_diagnose=not args.no_diagnose,
-            auto_output_dir=Path(args.auto_output) if args.auto_output else None,
+            auto_output_dir=auto_output_dir,
+            on_finish_cmd=on_finish_cmd,
+            agent_callback=agent_callback,
+            callback_cwd=callback_cwd,
+            callback_timeout_sec=callback_timeout,
             json_output=args.json,
         )
     except KeyboardInterrupt:

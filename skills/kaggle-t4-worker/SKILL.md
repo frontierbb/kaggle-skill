@@ -24,7 +24,7 @@ $GUARD = "$env:USERPROFILE\.gemini\config\plugins\kaggle-t4-worker\skills\kaggle
 ```
 
 **MCP Server (Antigravity / Gemini CLI / Claude Code / Cursor):**
-Run `kaggle-guard-mcp` (or `uvx --from git+https://github.com/frontierbb/kaggle-skill kaggle-guard-mcp`) to expose schema-validated MCP tools (`kaggle_doctor`, `kaggle_quota`, `kaggle_preflight`, `kaggle_push`, `kaggle_status`, `kaggle_diagnose`, `kaggle_output`) backed by the same `kaggle_t4_worker.guard` core.
+Run `kaggle-guard-mcp` (or `uvx --from git+https://github.com/frontierbb/kaggle-skill kaggle-guard-mcp`) to expose schema-validated MCP tools (`kaggle_doctor`, `kaggle_quota`, `kaggle_preflight`, `kaggle_push`, `kaggle_status`, `kaggle_diagnose`, `kaggle_output`, `kaggle_watch_start`) backed by the same `kaggle_guard` core.
 
 > Auth token lives strictly at `~/.kaggle/access_token` (referenced via local gitignored `.env`). **Never** read, print, commit, or embed the token. Never call raw `kaggle kernels push`, `kaggle datasets create`, or any delete command.
 
@@ -92,10 +92,23 @@ Using the JSON returned by `preflight`, send **one concise block** and wait for 
 
 Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout`) before launching the full run.
 
-### Step D — Backoff Monitoring, Auto-Diagnose, Download & Honest Reporting
-- **Never** poll in a shell `sleep` loop. Use `schedule` one-shot timers with **early-gate backoff** (checkpoints are also emitted in `preflight --json` under `monitoring_schedule` and printed after `push`):
-  1. **Early Startup Gate (3–5 min, `180s–240s`):** Schedule the first one-shot check 3–5 minutes after `push` to catch package install failures (`DEP_CONFLICT`), syntax errors (`SYNTAX_OR_NAME_ERROR`), T4 `sm_75` incompatibilities (`SM75_DTYPE_UNSUPPORTED`), or immediate `CUDA_OOM` without wasting hours.
-  2. **Backoff to ETA:** If still `RUNNING` after the early gate, schedule the next check at the mid-run checkpoint (for jobs >= 1h, e.g. 30 min) and/or at estimated completion, then 5-min (`300s`) follow-up backoff if still running near ETA.
+### Step D — Non-Blocking Full Automation (Timer or Event-Driven Watch), Auto-Diagnose & Honest Reporting
+- **Never** poll in a foreground/blocking shell `sleep` loop (coding agent tool calls time out and block the session). Choose one of two **100% hands-free** non-blocking patterns:
+  1. **Timer-based (`schedule` early-gate backoff — zero background process):** Use checkpoints emitted in `preflight --json` (`monitoring_schedule`):
+     - **Early Startup Gate (3–5 min, `180s–240s`):** Catch `DEP_CONFLICT`, `SYNTAX_OR_NAME_ERROR`, `SM75_DTYPE_UNSUPPORTED`, or early `CUDA_OOM`.
+     - **Backoff to ETA:** Schedule mid-run (for jobs >= 1h) and ETA checkpoints, then 5-min (`300s`) follow-up if still running.
+  2. **Event-driven (`watch --detach` + callback — 0 LLM tokens while waiting, instant wake-up):** Right after `push`, spawn a detached local watcher and exit the turn immediately:
+     ```powershell
+     kaggle-guard watch antigravity-<project>-<job> --detach `
+       --auto-output <local_output_dir> `
+       --agent-callback claude --desktop --json
+     # Or custom callback / webhook (MCP agents: call `kaggle_watch_start`):
+     kaggle-guard watch antigravity-<project>-<job> --detach `
+       --auto-output <local_output_dir> `
+       --on-finish-cmd 'my-trigger --event {event_file} --state {state}' --json
+     ```
+     When the kernel finishes (`COMPLETE`/`ERROR`/`CANCELLED`), the detached watcher automatically downloads & SHA-256-verifies outputs (or runs structured `diagnose`), writes `event_file`, and wakes the agent immediately.
+     - **Callback safety gate:** Headless wake-ups may automatically summarize results, run `diagnose`, and prepare patches/reports, but MUST NOT auto-push retries unless within pre-approved bounds (e.g., 2-phase smoke → full passing `preflight --from-smoke` exit `0`, or an explicit user-approved retry cap + `--timeout`).
 - Check progress, diagnose errors, & download:
   ```powershell
   & $KG $GUARD status antigravity-<project>-<job> --with-quota
@@ -132,7 +145,7 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 | `diagnose <slug> [--tail 25] [--json]` | Classify compacted kernel logs into structured error codes (`CUDA_OOM`, `SM75_DTYPE_UNSUPPORTED`, `DISK_LIMIT_20GB`, `DEP_CONFLICT`, etc.) with fix suggestions (`0` healthy/in-progress, `3` error). |
 | `files <slug>` | List output files produced by latest run. |
 | `output <slug> --out <dir> [--allow-failed]` | Verify `COMPLETE` status, download outputs, and validate `_run_result.json` SHA-256 integrity. |
-| `watch <slug> [--interval 150] [--desktop] [--webhook URL] [--event-file F] [--auto-output D] [--json]` | Local zero-LLM-token background watcher: polls status every 2–3 min (works even with `--no-internet` or `SIGKILL`), auto-diagnoses on error, and fires desktop/webhook/event-file wakeup. |
+| `watch <slug> [--detach] [--interval 150] [--auto-output D] [--agent-callback claude\|codex\|gemini] [--on-finish-cmd CMD] [--desktop] [--webhook URL] [--event-file F] [--log-file L] [--json]` | Zero-LLM-token local watcher (foreground or `--detach` non-blocking background): polls status every 2–3 min, auto-downloads/verifies outputs or runs `diagnose`, writes `event_file`, and wakes headless agents via callback/webhook. |
 | `dataset-init --project P --name N --dir D` | Create `dataset-metadata.json` (`antigravity-<P>-data-<N>`, ≤ 50 chars). |
 | `dataset-create --project P --dir D [--dry-run]` | Symlink/archive/streaming secret-scan & upload a **private** dataset (`-r zip`). |
 | `dataset-version --project P --dir D -m "note" [--dry-run]` | Push a new version of an existing private dataset. |

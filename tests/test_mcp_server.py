@@ -59,6 +59,7 @@ def test_mcp_lifecycle_and_tools_list() -> None:
         "kaggle_status",
         "kaggle_diagnose",
         "kaggle_output",
+        "kaggle_watch_start",
     }.issubset(names)
 
     unknown = mcp_server.handle_jsonrpc_message(
@@ -262,6 +263,52 @@ def test_mcp_serve_stdio_keeps_stdout_pure_jsonrpc(fake_env: dict[str, Any]) -> 
     is_err, q_payload = _decode_tool_result(r2)
     assert is_err is False
     assert q_payload["data"]["gpu_remaining_h"] == 10.0
+
+
+def test_mcp_watch_start_spawns_detached_non_blocking(
+    fake_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kaggle_guard.commands import watch as watch_mod
+
+    watch_dir = fake_env["root"] / "mcp_watch"
+    monkeypatch.setenv("KAGGLE_WATCH_DIR", str(watch_dir))
+
+    class _FakeProc:
+        pid = 51515
+
+    captured: dict[str, Any] = {}
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        captured["cmd"] = cmd
+        return _FakeProc()
+
+    monkeypatch.setattr(watch_mod.subprocess, "Popen", fake_popen)
+
+    resp = mcp_server.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "kaggle_watch_start",
+                "arguments": {
+                    "slug": "antigravity-demo-mcpw",
+                    "interval": 120,
+                    "agent_callback": "claude",
+                    "auto_output_dir": str(fake_env["root"] / "mcp_w_out"),
+                },
+            },
+        }
+    )
+    assert resp is not None
+    is_err, payload = _decode_tool_result(resp)
+    assert is_err is False
+    assert payload["ok"] is True
+    assert payload["data"]["detached"] is True
+    assert payload["data"]["pid"] == 51515
+    assert "--detach" not in captured["cmd"]
+    assert "--agent-callback" in captured["cmd"]
 
 
 def test_legacy_script_shim_works() -> None:

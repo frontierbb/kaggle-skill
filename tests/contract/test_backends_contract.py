@@ -146,3 +146,48 @@ def test_backend_contract_for_cli_and_api_adapters(
 
     assert backend.dataset_create(fake_env["root"]).returncode == 0
     assert backend.dataset_version(fake_env["root"], "v2").returncode == 0
+
+
+def test_get_backend_rejects_unknown_value(fake_env: dict[str, Any]) -> None:
+    from kaggle_guard.backends import get_backend
+    from kaggle_guard.config import GuardBlocked
+
+    cfg = fake_env["config"].load_config()
+    cfg["backend"] = "graphql"
+    with pytest.raises(GuardBlocked, match="Unsupported KAGGLE_GUARD_BACKEND"):
+        get_backend(cfg)
+
+
+def test_api_backend_authenticates_only_once_across_calls(
+    fake_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    auth_count = 0
+
+    class _CountingApi:
+        def authenticate(self) -> None:
+            nonlocal auth_count
+            auth_count += 1
+
+        def quota_view_cli(self) -> None:
+            print("RESOURCE USED REMAINING TOTAL REFRESH\nGPU 20h 10h 30h 2026-12-31")
+
+        def kernels_status(self, ref: str) -> dict[str, str]:
+            return {"status": "KernelWorkerStatus.COMPLETE"}
+
+    fake_pkg = types.ModuleType("kaggle")
+    fake_api_pkg = types.ModuleType("kaggle.api")
+    fake_ext_mod = types.ModuleType("kaggle.api.kaggle_api_extended")
+    fake_ext_mod.KaggleApi = _CountingApi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "kaggle", fake_pkg)
+    monkeypatch.setitem(sys.modules, "kaggle.api", fake_api_pkg)
+    monkeypatch.setitem(sys.modules, "kaggle.api.kaggle_api_extended", fake_ext_mod)
+
+    cfg = fake_env["config"].load_config()
+    backend = ApiBackend(cfg)
+    assert backend.get_quota().gpu_remaining_h == 10.0
+    assert backend.get_quota().gpu_total_h == 30.0
+    assert backend.kernel_status("testuser/antigravity-demo-job").returncode == 0
+    assert auth_count == 1

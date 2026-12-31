@@ -11,20 +11,20 @@ from kaggle_guard.commands.dataset import (
     cmd_dataset_init,
     cmd_dataset_version,
 )
+from kaggle_guard.commands.diagnose import cmd_diagnose
 from kaggle_guard.commands.doctor import cmd_doctor
 from kaggle_guard.commands.index import cmd_index, cmd_list, cmd_register
 from kaggle_guard.commands.kernel import (
     cmd_bundle,
-    cmd_diagnose,
     cmd_files,
     cmd_init,
     cmd_logs,
     cmd_output,
-    cmd_preflight,
     cmd_push,
     cmd_status,
     cmd_validate,
 )
+from kaggle_guard.commands.preflight import cmd_preflight
 from kaggle_guard.commands.quota import cmd_quota
 from kaggle_guard.commands.setup import cmd_setup
 from kaggle_guard.config import (

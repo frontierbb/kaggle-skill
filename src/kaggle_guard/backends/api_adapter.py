@@ -20,17 +20,21 @@ class ApiBackend:
 
     def __init__(self, cfg: dict[str, Any], api_client: Any = None) -> None:
         self.cfg = cfg
-        self._injected_client = api_client
+        self._cached_client: Any = api_client
+        self._cached_token: str | None = None
 
     def _get_client(self) -> tuple[Any, str]:
+        if self._cached_client is not None and self._cached_token is not None:
+            return self._cached_client, self._cached_token
         tok = read_active_token(self.cfg)
         if not tok:
             raise GuardBlocked(
                 "Kaggle auth token missing. Place your KGAT_ token (UTF-8, no BOM) in "
                 f"{self.cfg['token_file']} or set KAGGLE_API_TOKEN in environment."
             )
-        if self._injected_client is not None:
-            return self._injected_client, tok
+        self._cached_token = tok
+        if self._cached_client is not None:
+            return self._cached_client, tok
 
         os.environ["KAGGLE_API_TOKEN"] = tok
         try:
@@ -43,10 +47,12 @@ class ApiBackend:
             ) from exc
         api = KaggleApi()
         api.authenticate()
+        self._cached_client = api
         return api, tok
 
-    def _call_captured(self, fn: Any, *args: Any, **kwargs: Any) -> BackendResult:
-        _, tok = self._get_client()
+    def _call_captured(
+        self, tok: str, fn: Any, *args: Any, **kwargs: Any
+    ) -> BackendResult:
         buf_out = io.StringIO()
         buf_err = io.StringIO()
         try:
@@ -73,8 +79,8 @@ class ApiBackend:
 
     def get_quota(self) -> QuotaInfo:
         """Fetch weekly GPU/TPU quota via KaggleApi."""
-        client, _ = self._get_client()
-        res = self._call_captured(client.quota_view_cli)
+        client, tok = self._get_client()
+        res = self._call_captured(tok, client.quota_view_cli)
         if res.returncode != 0:
             raise BackendError(f"KaggleApi quota_view failed: {res.stderr}")
         return parse_quota_output(res.stdout)
@@ -88,13 +94,13 @@ class ApiBackend:
         no_run: bool = False,
     ) -> BackendResult:
         """Push a validated kernel directory via `KaggleApi.kernels_push_cli`."""
-        client, _ = self._get_client()
+        client, tok = self._get_client()
         kwargs: dict[str, Any] = {"timeout": timeout}
         if accelerator:
             kwargs["accelerator"] = accelerator
         if no_run:
             kwargs["no_run"] = True
-        return self._call_captured(client.kernels_push_cli, str(job_dir), **kwargs)
+        return self._call_captured(tok, client.kernels_push_cli, str(job_dir), **kwargs)
 
     def list_kernels(self, *, page_size: int = 100) -> BackendResult:
         """List user's kernels and normalize to CSV output matching CLI contract."""
@@ -144,24 +150,25 @@ class ApiBackend:
 
     def kernel_files(self, ref: str) -> BackendResult:
         """List kernel output files via `KaggleApi.kernels_list_files_cli`."""
-        client, _ = self._get_client()
-        return self._call_captured(client.kernels_list_files_cli, ref)
+        client, tok = self._get_client()
+        return self._call_captured(tok, client.kernels_list_files_cli, ref)
 
     def kernel_logs(self, ref: str) -> BackendResult:
         """Fetch execution logs via `KaggleApi.kernels_logs_cli`."""
-        client, _ = self._get_client()
-        return self._call_captured(client.kernels_logs_cli, ref)
+        client, tok = self._get_client()
+        return self._call_captured(tok, client.kernels_logs_cli, ref)
 
     def kernel_output(self, ref: str, out_dir: Path) -> BackendResult:
         """Download kernel outputs into `out_dir` via `KaggleApi.kernels_output`."""
-        client, _ = self._get_client()
+        client, tok = self._get_client()
         out_dir.mkdir(parents=True, exist_ok=True)
-        return self._call_captured(client.kernels_output, ref, path=str(out_dir))
+        return self._call_captured(tok, client.kernels_output, ref, path=str(out_dir))
 
     def dataset_create(self, ds_dir: Path) -> BackendResult:
         """Create a PRIVATE Kaggle dataset (`public=False`, `dir_mode='zip'`)."""
-        client, _ = self._get_client()
+        client, tok = self._get_client()
         return self._call_captured(
+            tok,
             client.dataset_create_new,
             str(ds_dir),
             public=False,
@@ -171,8 +178,9 @@ class ApiBackend:
 
     def dataset_version(self, ds_dir: Path, message: str) -> BackendResult:
         """Create a new version of an existing PRIVATE dataset."""
-        client, _ = self._get_client()
+        client, tok = self._get_client()
         return self._call_captured(
+            tok,
             client.dataset_create_version,
             str(ds_dir),
             message,

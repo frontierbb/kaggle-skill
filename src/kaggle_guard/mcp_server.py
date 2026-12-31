@@ -14,14 +14,14 @@ import sys
 from typing import Any
 
 from kaggle_guard import __version__
+from kaggle_guard.commands.diagnose import cmd_diagnose
 from kaggle_guard.commands.doctor import cmd_doctor
 from kaggle_guard.commands.kernel import (
-    cmd_diagnose,
     cmd_output,
-    cmd_preflight,
     cmd_push,
     cmd_status,
 )
+from kaggle_guard.commands.preflight import cmd_preflight
 from kaggle_guard.commands.quota import cmd_quota
 from kaggle_guard.config import (
     DEFAULT_DIAGNOSE_TAIL_LINES,

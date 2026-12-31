@@ -124,3 +124,14 @@ Kaggle `kernels push` uploads **only `code_file`**. `kaggle_guard.py validate` b
   - `DISK_LIMIT_20GB`: `/kaggle/working` cap exceeded → move HF/tmp caches to `/tmp` (`HF_HOME=/tmp/hf_cache`), prune checkpoints (`save_total_limit=1`).
   - `DEP_CONFLICT`: `pip` resolver conflict, missing module, or PyTorch ABI mismatch → keep Kaggle's PyTorch+CUDA, use Tier 1 `--requirements` or Tier 2 `/tmp` `uv` venv, or `bundle` local modules.
   - Also detects `HARDWARE_GUARD_ABORT`, `SYNTAX_OR_NAME_ERROR`, `AUTH_OR_NETWORK_ERROR`, `CPU_RAM_OOM`, `TIMEOUT_OR_CANCELLED`, and falls back to `UNKNOWN_ERROR` with `tail_excerpt`.
+
+## 8. Dual T4 Multi-GPU Utilization & Checkpoint Resume Chaining
+- **Avoid wasting 50% of Dual T4 (`2 x 15 GB`, Turing `sm_75`, no NVLink):**
+  - Default PyTorch scripts often run only on `cuda:0`. `kaggle_guard.py validate` / `preflight` / `push` emit a non-blocking `[WARN]` when `NvidiaTeslaT4` is enabled without multi-GPU usage (`torchrun`, `accelerate`, `DistributedDataParallel`, `device_map="balanced"` / `"auto"`, etc.).
+  - Use `kaggle_guard.py init --project <p> --job <j> --template dual-t4` (copies `assets/job_gpu_dual_t4_ddp.py`), which sets PCIe-safe NCCL flags (`NCCL_P2P_DISABLE=1`, `NCCL_IB_DISABLE=1`) and provides ready-to-use `EXECUTION_MODE = "ddp"` (`torchrun --nproc_per_node=2`) and `EXECUTION_MODE = "balanced_inference"` (`device_map="balanced"`, `max_memory={0: "13GiB", 1: "13GiB"}`).
+- **Resume training across `--timeout` boundaries without local re-upload:**
+  - Kaggle rejects circular `kernel_sources` (a kernel cannot mount itself). To continue from a previous run's checkpoints, create a new stage slug (e.g., `<job>-s2`) with `--resume-from <prev-slug>`:
+    ```powershell
+    & $KG $GUARD init --project <p> --job train-s2 --template dual-t4 --resume-from antigravity-<p>-train-s1 --dir <dir_s2>
+    ```
+  - `kaggle_guard.py` validates the `antigravity-*` prefix, blocks self-mounts, appends `<user>/<prev-slug>` to `kernel_sources`, and injects `RESUME_KERNEL_SLUG` (`AG_RESUME_KERNEL_SLUG` for `bundle`), so the job reads checkpoints directly from `/kaggle/input/<prev-slug>/checkpoints/`.

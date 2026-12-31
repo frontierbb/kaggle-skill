@@ -90,6 +90,26 @@ EARLY_CHECK_MIN_SEC = 180
 EARLY_CHECK_LONG_SEC = 240
 FOLLOWUP_BACKOFF_SEC = 300
 
+# Static heuristics indicating a script intentionally uses multiple GPUs on Dual T4.
+MULTI_GPU_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bdevice_map\s*="),
+    re.compile(r"\bDistributedDataParallel\b"),
+    re.compile(r"\bDataParallel\b"),
+    re.compile(r"\btorch\.distributed\b"),
+    re.compile(r"\binit_process_group\b"),
+    re.compile(r"\btorchrun\b"),
+    re.compile(r"\b(?:from|import)\s+accelerate\b"),
+    re.compile(r"\baccelerate\s+launch\b"),
+    re.compile(r"\bAccelerator\s*\("),
+    re.compile(r"\b(?:from|import)\s+deepspeed\b"),
+    re.compile(r"\bFullyShardedDataParallel\b"),
+    re.compile(r"cuda:1\b"),
+    re.compile(r"\btorch\.multiprocessing\b"),
+    re.compile(r"\bmp\.spawn\b"),
+    re.compile(r"\btensor_parallel_size\b"),
+    re.compile(r"\b(?:from|import)\s+vllm\b"),
+)
+
 # Structured diagnostic rules ordered by root-cause specificity.
 DIAGNOSE_RULES: list[dict[str, Any]] = [
     {
@@ -885,6 +905,7 @@ def _assert_no_symlinks_in_tree(root: Path, skip_dirs: set[str] | None = None) -
 
 def _validate_sources(meta: dict[str, Any], username: str) -> None:
     """Block mounting personal own-account sources outside the `antigravity-` prefix."""
+    self_id = str(meta.get("id", "")).strip().lower()
     for kind in ("kernel_sources", "dataset_sources", "model_sources"):
         raw_list = meta.get(kind, [])
         if raw_list is None:
@@ -896,13 +917,20 @@ def _validate_sources(meta: dict[str, Any], username: str) -> None:
                 raise GuardBlocked(
                     f"Invalid entry in '{kind}': {entry!r} (expected '<owner>/<slug>')."
                 )
-            owner, slug = entry.strip().split("/", 2)[:2]
+            norm_entry = entry.strip()
+            owner, slug = norm_entry.split("/", 2)[:2]
             if owner.lower() == username.lower() and (
                 not slug.startswith("antigravity-") or not SLUG_RE.match(slug)
             ):
                 raise GuardBlocked(
                     f"Refusing to mount personal {kind} '{entry}': "
                     "own-account sources must use the 'antigravity-' prefix."
+                )
+            if kind == "kernel_sources" and self_id and norm_entry.lower() == self_id:
+                raise GuardBlocked(
+                    f"Kernel '{meta.get('id')}' cannot mount itself in kernel_sources "
+                    "(circular dependency on Kaggle). Create a new stage slug "
+                    "(e.g. '<job>-s2') with --resume-from <prev-slug>."
                 )
     comp = meta.get("competition_sources", [])
     if comp is not None and (
@@ -911,6 +939,83 @@ def _validate_sources(meta: dict[str, Any], username: str) -> None:
         raise GuardBlocked(
             "kernel-metadata.json 'competition_sources' must be a list of strings."
         )
+
+
+def _resolve_resume_source(
+    resume_from: str, username: str, target_id: str
+) -> tuple[str, str]:
+    """Validate `--resume-from <prev-slug>` for mounting prior kernel outputs."""
+    prev_ref, prev_slug = normalize_read_slug(resume_from, username)
+    if prev_ref.lower() == target_id.lower():
+        raise GuardBlocked(
+            f"--resume-from '{prev_ref}' cannot match target kernel '{target_id}' "
+            "(Kaggle rejects circular kernel_sources). Use a new stage slug "
+            "(e.g. '<job>-s2')."
+        )
+    return prev_ref, prev_slug
+
+
+def _extract_searchable_code(code_path: Path) -> str:
+    """Return combined Python source from a script, bundled ZIP, or notebook."""
+    suffix = code_path.suffix.lower()
+    if suffix == ".ipynb":
+        try:
+            nb = json.loads(code_path.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, json.JSONDecodeError):
+            return ""
+        cells = nb.get("cells") if isinstance(nb, dict) else []
+        if not isinstance(cells, list):
+            return ""
+        parts: list[str] = []
+        for cell in cells:
+            if isinstance(cell, dict) and cell.get("cell_type") == "code":
+                src = cell.get("source", "")
+                parts.append("".join(src) if isinstance(src, list) else str(src))
+        return "\n".join(parts)
+
+    if suffix != ".py":
+        return ""
+    try:
+        text = code_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+    # If this is a bundled runner, inspect only the bundled user .py sources
+    # inside BUNDLE_B64 so outer wrapper boilerplate cannot mask single-GPU code.
+    m = re.search(r"BUNDLE_B64\s*=\s*\((.*?)\)", text, re.DOTALL)
+    if not m:
+        return text
+    b64_chunks = re.findall(r'"([A-Za-z0-9+/=]+)"', m.group(1))
+    if not b64_chunks:
+        return text
+    bundled_sources: list[str] = []
+    try:
+        raw_zip = base64.b64decode("".join(b64_chunks).encode("ascii"))
+        with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+            for info in zf.infolist():
+                if not info.is_dir() and info.filename.lower().endswith(".py"):
+                    bundled_sources.append(
+                        zf.read(info).decode("utf-8", errors="ignore")
+                    )
+    except (ValueError, zipfile.BadZipFile, OSError):
+        return text
+    return "\n".join(bundled_sources) if bundled_sources else text
+
+
+def _check_dual_t4_utilization(meta: dict[str, Any], code_path: Path) -> str | None:
+    """Return a non-blocking warning if Dual T4 is enabled without multi-GPU usage."""
+    if not meta.get("enable_gpu") or meta.get("machine_shape") != ALLOWED_MACHINE_SHAPE:
+        return None
+    source = _extract_searchable_code(code_path)
+    if not source:
+        return None
+    if any(pat.search(source) for pat in MULTI_GPU_PATTERNS):
+        return None
+    return (
+        f"Dual T4 (2x15GB) is enabled, but '{code_path.name}' shows no multi-GPU "
+        "usage (torchrun/accelerate/DDP/device_map='balanced'). 50% of GPU "
+        "capacity may sit idle; consider `init --template dual-t4` or sharding."
+    )
 
 
 def _check_no_sibling_imports(job_dir: Path, code_path: Path) -> None:
@@ -1316,13 +1421,26 @@ def _parse_requirements_file(
 
 
 def _load_starter_template(
-    slug: str, cpu_only: bool, pinned_packages: list[str] | None = None
+    slug: str,
+    cpu_only: bool,
+    pinned_packages: list[str] | None = None,
+    template: str = "gpu-t4",
+    resume_slug: str = "",
 ) -> str:
-    tpl_name = "job_cpu.py" if cpu_only else "job_gpu_t4.py"
+    if cpu_only:
+        tpl_name = "job_cpu.py"
+    elif template == "dual-t4":
+        tpl_name = "job_gpu_dual_t4_ddp.py"
+    else:
+        tpl_name = "job_gpu_t4.py"
     tpl_path = ASSETS_DIR / tpl_name
     if not tpl_path.is_file():
         raise GuardBlocked(f"Starter template missing: {tpl_path}")
-    content = tpl_path.read_text(encoding="utf-8").replace("__JOB_SLUG__", slug)
+    content = (
+        tpl_path.read_text(encoding="utf-8")
+        .replace("__JOB_SLUG__", slug)
+        .replace("__RESUME_KERNEL_SLUG__", resume_slug)
+    )
     pkgs = pinned_packages or []
     replacement = f"PINNED_PACKAGES: list[str] = {json.dumps(pkgs)}"
     return content.replace(PINNED_PACKAGES_MARKER, replacement)
@@ -1564,6 +1682,7 @@ def _render_bundle_runner(
     payload_b64: str,
     cpu_only: bool,
     pinned_packages: list[str] | None = None,
+    resume_slug: str = "",
 ) -> str:
     norm_entry = entry.replace("\\", "/").lstrip("./")
     pkgs_json = json.dumps(pinned_packages or [])
@@ -1642,6 +1761,7 @@ JOB_SLUG = "{slug}"
 BUNDLE_SHA256 = "{bundle_sha256}"
 ENTRY = "{norm_entry}"
 ENTRY_KIND = "{entry_kind}"
+RESUME_KERNEL_SLUG = "{resume_slug}"
 PINNED_PACKAGES: list[str] = {pkgs_json}
 SNAPSHOT_PACKAGES = (
     "torch",
@@ -1772,6 +1892,7 @@ def main() -> int:
         "job_slug": JOB_SLUG,
         "bundle_sha256": BUNDLE_SHA256,
         "entry": ENTRY,
+        "resume_kernel_slug": RESUME_KERNEL_SLUG or None,
         "pinned_packages": PINNED_PACKAGES,
         "status": "error",
         "started_at_utc": started_at,
@@ -1784,6 +1905,8 @@ def main() -> int:
         _install_pinned_packages(PINNED_PACKAGES)
         receipt["packages"] = _collect_packages_snapshot(PINNED_PACKAGES)
         extract_dir = _extract_bundle()
+        if RESUME_KERNEL_SLUG:
+            os.environ["AG_RESUME_KERNEL_SLUG"] = RESUME_KERNEL_SLUG
         sys.path.insert(0, str(extract_dir))
         if ENTRY_KIND == "callable":
             mod_name, func_name = ENTRY.split(":", 1)
@@ -2490,6 +2613,9 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 
         code_path = (resolved_dir / str(meta["code_file"])).resolve()
         meta_path = resolved_dir / "kernel-metadata.json"
+        dual_warn = _check_dual_t4_utilization(meta, code_path)
+        if dual_warn:
+            warnings.append(dual_warn)
         target_block = {
             "id": meta["id"],
             "slug": slug,
@@ -2627,8 +2753,19 @@ def cmd_init(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     )
     job_dir.mkdir(parents=True, exist_ok=True)
     username = _require_username(cfg)
+    target_id = f"{username}/{slug}"
+    if args.cpu_only and args.template == "dual-t4":
+        raise GuardBlocked("--template dual-t4 cannot be combined with --cpu-only.")
+    kernel_sources = list(args.kernel_source or [])
+    resume_slug = ""
+    if args.resume_from:
+        prev_ref, resume_slug = _resolve_resume_source(
+            args.resume_from, username, target_id
+        )
+        if prev_ref not in kernel_sources:
+            kernel_sources.append(prev_ref)
     meta = {
-        "id": f"{username}/{slug}",
+        "id": target_id,
         "title": slug,
         "code_file": args.code_file,
         "language": "python",
@@ -2639,7 +2776,7 @@ def cmd_init(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "enable_internet": not args.no_internet,
         "dataset_sources": args.dataset_source or [],
         "competition_sources": args.competition_source or [],
-        "kernel_sources": args.kernel_source or [],
+        "kernel_sources": kernel_sources,
         "model_sources": args.model_source or [],
     }
     _validate_sources(meta, username)
@@ -2658,7 +2795,13 @@ def cmd_init(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     code_path = job_dir / args.code_file
     if not code_path.exists() and args.code_file.endswith(".py"):
         code_path.write_text(
-            _load_starter_template(slug, args.cpu_only, pinned_packages),
+            _load_starter_template(
+                slug,
+                args.cpu_only,
+                pinned_packages,
+                template=args.template,
+                resume_slug=resume_slug,
+            ),
             encoding="utf-8",
         )
     print(f"[INIT] {meta['id']} -> {job_dir}")
@@ -2666,6 +2809,11 @@ def cmd_init(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         f"       Virtual collection: antigravity-{project} "
         f"| slug_len={len(slug)}/{MAX_SLUG_LEN}"
     )
+    if resume_slug:
+        print(
+            f"[RESUME] Mounted previous kernel output '{username}/{resume_slug}' "
+            f"-> /kaggle/input/{resume_slug}"
+        )
     return EXIT_OK
 
 
@@ -2683,8 +2831,17 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     )
 
     username = _require_username(cfg)
+    target_id = f"{username}/{slug}"
+    kernel_sources = list(args.kernel_source or [])
+    resume_slug = ""
+    if args.resume_from:
+        prev_ref, resume_slug = _resolve_resume_source(
+            args.resume_from, username, target_id
+        )
+        if prev_ref not in kernel_sources:
+            kernel_sources.append(prev_ref)
     meta = {
-        "id": f"{username}/{slug}",
+        "id": target_id,
         "title": slug,
         "code_file": "run.py",
         "language": "python",
@@ -2695,7 +2852,7 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         "enable_internet": not args.no_internet,
         "dataset_sources": args.dataset_source or [],
         "competition_sources": args.competition_source or [],
-        "kernel_sources": args.kernel_source or [],
+        "kernel_sources": kernel_sources,
         "model_sources": args.model_source or [],
     }
     if not args.cpu_only:
@@ -2723,6 +2880,7 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         payload_b64=payload_b64,
         cpu_only=args.cpu_only,
         pinned_packages=pinned_packages,
+        resume_slug=resume_slug,
     )
 
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -2737,15 +2895,23 @@ def cmd_bundle(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         f"         files={len(included_files)} | zip={len(zip_bytes)} bytes | "
         f"bundle_sha256={bundle_sha256}"
     )
+    if resume_slug:
+        print(
+            f"[RESUME] Mounted previous kernel output '{username}/{resume_slug}' "
+            f"-> /kaggle/input/{resume_slug}"
+        )
     return EXIT_OK
 
 
 def cmd_validate(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     """Validate a kernel directory offline without pushing."""
     proj = args.project
-    meta = validate_kernel_dir(
-        Path(args.dir), cfg, project=proj, cpu_only=args.cpu_only
-    )
+    job_dir = Path(args.dir)
+    meta = validate_kernel_dir(job_dir, cfg, project=proj, cpu_only=args.cpu_only)
+    code_path = (job_dir.resolve() / str(meta["code_file"])).resolve()
+    dual_warn = _check_dual_t4_utilization(meta, code_path)
+    if dual_warn:
+        print(f"[WARN] {dual_warn}", file=sys.stderr)
     print(
         f"[PASS] Validated {meta['id']} (private={meta['is_private']}, "
         f"gpu={meta['enable_gpu']}, tpu={meta['enable_tpu']}, "
@@ -2766,6 +2932,11 @@ def cmd_push(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     meta = validate_kernel_dir(job_dir, cfg, project=project, cpu_only=args.cpu_only)
     job_dir = job_dir.resolve()
     slug = meta["title"]
+    dual_warn = _check_dual_t4_utilization(
+        meta, (job_dir / str(meta["code_file"])).resolve()
+    )
+    if dual_warn:
+        print(f"[WARN] {dual_warn}", file=sys.stderr)
 
     if not args.cpu_only and not args.no_run:
         try:
@@ -3423,6 +3594,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_i.add_argument("--kernel-type", default="script", choices=["script", "notebook"])
     p_i.add_argument("--no-internet", action="store_true")
     p_i.add_argument("--cpu-only", action="store_true")
+    p_i.add_argument(
+        "--template",
+        default="gpu-t4",
+        choices=["gpu-t4", "dual-t4"],
+        help=(
+            "Starter template for GPU jobs: 'gpu-t4' (default) or 'dual-t4' "
+            "(torchrun DDP / device_map='balanced' + checkpoint resume)."
+        ),
+    )
+    p_i.add_argument(
+        "--resume-from",
+        default=None,
+        help=(
+            "Mount a previous antigravity-* kernel's outputs in kernel_sources "
+            "(/kaggle/input/<prev-slug>) to resume training from checkpoints."
+        ),
+    )
     p_i.add_argument("--kernel-source", action="append", default=[])
     p_i.add_argument("--dataset-source", action="append", default=[])
     p_i.add_argument("--competition-source", action="append", default=[])
@@ -3453,6 +3641,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_b.add_argument("--dir", default=None, help="Target job folder.")
     p_b.add_argument("--no-internet", action="store_true")
     p_b.add_argument("--cpu-only", action="store_true")
+    p_b.add_argument(
+        "--resume-from",
+        default=None,
+        help=(
+            "Mount a previous antigravity-* kernel's outputs in kernel_sources "
+            "(/kaggle/input/<prev-slug>) to resume training from checkpoints."
+        ),
+    )
     p_b.add_argument("--kernel-source", action="append", default=[])
     p_b.add_argument("--dataset-source", action="append", default=[])
     p_b.add_argument("--competition-source", action="append", default=[])

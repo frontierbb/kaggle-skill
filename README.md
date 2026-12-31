@@ -39,7 +39,7 @@ Whenever the plugin is attached to a new machine, the agent runs `kaggle_guard.p
 - `setup.ps1` / `setup.sh` + `requirements.txt` — Cross-platform portable bootstrap (`kaggle==2.2.5`, `six==1.17.0`, `pyyaml`).
 - `rules/AGENTS.md` — Always-on governance rules (plain Markdown without frontmatter; first-run host profiling, 1-shot user approval, TPU ban, private-only, strict prefix allowlist including `*_sources`, timeout-aware `2.0h` reserve floor, honest failure reporting, secret hygiene).
 - `skills/kaggle-t4-worker/SKILL.md` — Operational runbook for Antigravity.
-- `skills/kaggle-t4-worker/assets/` — Self-contained job templates (`job_gpu_t4.py`, `job_cpu.py`) with `SMOKE_MODE`, pinned package installs, and `_run_result.json` receipts.
+- `skills/kaggle-t4-worker/assets/` — Self-contained job templates (`job_gpu_t4.py`, `job_gpu_dual_t4_ddp.py`, `job_cpu.py`) with `SMOKE_MODE`, Dual T4 DDP/`device_map="balanced"`, checkpoint resume, pinned package installs, and `_run_result.json` receipts.
 - `skills/kaggle-t4-worker/references/kernel_conventions.md` — Host-to-Kaggle Dual T4 (`sm_75`) compatibility, pinning, smoke test, receipt schema, and multi-file packaging guide.
 - `skills/kaggle-t4-worker/scripts/kaggle_guard.py` — Code-enforced wrapper CLI around the official `kaggle` CLI (`doctor`, `preflight`, `bundle`, `validate`, `push`, `status`, `diagnose`, `output`, streaming/archive secret scanning, symlink & sibling-import guards, reproducibility manifests).
 - `tests/` — `pytest` suite using a fake Kaggle CLI shim (no real Kaggle calls).

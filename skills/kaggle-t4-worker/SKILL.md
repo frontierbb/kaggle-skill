@@ -48,9 +48,16 @@ Whenever the plugin is used on a machine for the first time (or `~/.kaggle/antig
    # Option 1: Single-file starter from assets/ (includes T4 guard, SMOKE_MODE, _run_result.json)
    & $KG $GUARD init --project <project-lowercase> --job <short-job> --dir <job_dir>
 
+   # Option 1b: Dual T4 multi-GPU starter (torchrun DDP / device_map="balanced" + checkpoint resume)
+   & $KG $GUARD init --project <project-lowercase> --job <short-job> --template dual-t4 --dir <job_dir>
+
    # Option 2: Multi-file Python project (<= 512 KB compressed -> deterministic self-contained run.py)
    & $KG $GUARD bundle --project <project-lowercase> --job <short-job> `
      --src <src_dir> --entry pkg/main.py --dir <job_dir>
+
+   # Resuming training after hitting --timeout (mounts previous output at /kaggle/input/<prev-slug>/):
+   & $KG $GUARD init --project <project-lowercase> --job <short-job>-s2 --template dual-t4 `
+     --resume-from antigravity-<project-lowercase>-<short-job> --dir <job_dir_s2>
    ```
 3. Run **one single `preflight` call** to refresh stale host profile (`doctor`), validate metadata/secrets/imports/`*_sources`, verify timeout-aware GPU quota vs `2.0h` reserve, and build the dry-run push plan:
    ```powershell
@@ -109,9 +116,9 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 | `doctor [--json] [--no-save]` | Inspect local OS/CPU/RAM/GPU/Python & setup readiness; save host-to-Kaggle compatibility profile. |
 | `preflight --project P --dir D [--timeout S] [--from-smoke R] [--max-vram-pct 85] [--timeout-buffer 1.35] [--cpu-only] [--no-run] [--allow-below-reserve] [--refresh-host] [--json]` | Single-command preflight: refresh stale host profile, validate dir, evaluate optional 2-phase smoke telemetry gates (`peak_vram_pct < 85%`, auto `--timeout`), check quota vs `2.0h`, and emit dry-run approval JSON. |
 | `quota [--json]` | Weekly GPU/TPU quota vs `2.0h` minimum reserve buffer. |
-| `init --project P --job J [--dir D] [--cpu-only] [--requirements F] [--allow-torch-override] [--kernel-source ...] [--dataset-source ...] [--model-source ...]` | Scaffold `kernel-metadata.json` + starter script from `assets/` (with optional pinned packages). |
-| `bundle --project P --job J --src S --entry E [--dir D] [--cpu-only] [--requirements F] [--allow-torch-override]` | Deterministically bundle a multi-file Python project into self-contained `run.py` with SHA-256 check, env snapshot & receipt. |
-| `validate --project P --dir D [--cpu-only]` | Offline invariant, `*_sources`, symlink, sibling-import AST, and streaming secret check (`0` PASS, `2` BLOCKED). |
+| `init --project P --job J [--dir D] [--template gpu-t4\|dual-t4] [--resume-from S] [--cpu-only] [--requirements F] [--allow-torch-override] [--kernel-source ...] [--dataset-source ...] [--model-source ...]` | Scaffold `kernel-metadata.json` + starter script from `assets/` (`gpu-t4`, `dual-t4` DDP/balanced inference, or CPU) with optional checkpoint resume mount. |
+| `bundle --project P --job J --src S --entry E [--dir D] [--resume-from K] [--cpu-only] [--requirements F] [--allow-torch-override]` | Deterministically bundle a multi-file Python project into self-contained `run.py` with SHA-256 check, env snapshot, optional `--resume-from`, & receipt. |
+| `validate --project P --dir D [--cpu-only]` | Offline invariant, `*_sources` (incl. self-mount block), symlink, sibling-import AST, streaming secret check, and Dual T4 multi-GPU utilization warning (`0` PASS, `2` BLOCKED). |
 | `push --project P --dir D --timeout S [--dry-run] [--no-run] [--allow-below-reserve]` | Validate, enforce `remaining - timeout >= reserve`, push Dual T4, write `run-manifest.json`, update index. |
 | `list (--project P \| --all-antigravity) [--include-legacy]` | List only `antigravity-*` kernels (personal notebooks hidden). |
 | `status <slug> [--with-quota] [--json]` | Check status (`0` COMPLETE/RUNNING/QUEUED, `3` ERROR/CANCELLED, `1` UNKNOWN/CLI error). |
@@ -128,5 +135,5 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 ---
 
 ## 3. Supporting Files
-- Templates: `assets/job_gpu_t4.py`, `assets/job_cpu.py`
+- Templates: `assets/job_gpu_t4.py`, `assets/job_gpu_dual_t4_ddp.py` (2× T4 DDP / `device_map="balanced"` + checkpoint resume), `assets/job_cpu.py`
 - Kernel writing, Dual T4 `sm_75`, host compatibility, receipt schema, and multi-file packaging guide: [references/kernel_conventions.md](references/kernel_conventions.md)

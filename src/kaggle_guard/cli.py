@@ -164,11 +164,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_i.add_argument("--cpu-only", action="store_true")
     p_i.add_argument(
         "--template",
-        default="gpu-t4",
-        choices=["gpu-t4", "dual-t4"],
+        default=None,
+        choices=["dual-t4", "gpu-t4"],
         help=(
-            "Starter template for GPU jobs: 'gpu-t4' (default) or 'dual-t4' "
-            "(torchrun DDP / device_map='balanced' + checkpoint resume)."
+            "Starter template for GPU jobs: 'dual-t4' (default, 2xT4 workers/"
+            "DDP/balanced + SafeDrain + resume) or legacy 'gpu-t4'."
+        ),
+    )
+    p_i.add_argument(
+        "--mode",
+        default="ddp",
+        choices=["workers", "ddp", "balanced"],
+        help=(
+            "Dual-T4 orchestration mode for the default template: 'workers' "
+            "(2 independent cuda:0/cuda:1 workers for DS/batch inference), "
+            "'ddp' (torchrun 2-GPU DDP, default), or 'balanced' (device_map)."
         ),
     )
     p_i.add_argument(

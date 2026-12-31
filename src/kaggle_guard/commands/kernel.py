@@ -157,6 +157,8 @@ def cmd_init(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     target_id = f"{username}/{slug}"
     if args.cpu_only and args.template == "dual-t4":
         raise GuardBlocked("--template dual-t4 cannot be combined with --cpu-only.")
+    effective_template = args.template or "dual-t4"
+    execution_mode = getattr(args, "mode", "ddp") or "ddp"
     kernel_sources = list(args.kernel_source or [])
     resume_slug = ""
     if args.resume_from:
@@ -200,8 +202,9 @@ def cmd_init(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                 slug,
                 args.cpu_only,
                 pinned_packages,
-                template=args.template,
+                template=effective_template,
                 resume_slug=resume_slug,
+                execution_mode=execution_mode,
             ),
             encoding="utf-8",
         )

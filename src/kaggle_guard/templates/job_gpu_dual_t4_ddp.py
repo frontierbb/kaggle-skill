@@ -1,11 +1,21 @@
-"""__JOB_SLUG__ — Private Antigravity Kaggle Dual T4 (2x15GB, sm_75) DDP/Inference job.
+"""__JOB_SLUG__ — Default Antigravity Kaggle Dual T4 (2x15GB, sm_75) job template.
 
-Supports two Dual-T4 execution modes (no NVLink; PCIe-safe NCCL flags enabled):
-  * EXECUTION_MODE = "ddp"                -> Multi-GPU training (torchrun/accelerate)
-  * EXECUTION_MODE = "balanced_inference" -> Multi-GPU inference (device_map="balanced")
-
-Supports checkpoint resume across runs by mounting the previous kernel's output
-via `kernel_sources` (`--resume-from <prev-slug>` -> `/kaggle/input/<prev-slug>/`).
+Domain-neutral across Data Science and AI, built on two core pillars:
+  1. Full 2xT4 utilization via 3 universal orchestration modes (`EXECUTION_MODE`):
+     - "workers"  -> 2 independent GPU workers (cuda:0 & cuda:1, no NCCL):
+                     Data Science (K-Fold CV, Optuna, XGBoost/CatBoost/LightGBM)
+                     or AI batch inference (TTS, OCR, VLM, embeddings).
+     - "ddp"      -> PyTorch DDP via `torchrun --nproc_per_node=2` with PCIe-safe
+                     NCCL flags and synchronized SafeDrain broadcast across ranks.
+     - "balanced" -> Multi-GPU inference via `device_map="balanced"` for models
+                     exceeding 15 GB VRAM.
+  2. Strict storage & lifecycle management:
+     - `/tmp` holds all scratch/caches (`HF_HOME`, `TORCH_HOME`, `TMPDIR`, ...).
+     - `/kaggle/working` (20 GB cap) stores only final outputs, the latest
+       checkpoint (`save_total_limit=1`, neutral `checkpoints/state.json`), and
+       `_run_result.json`.
+     - Shared `_find_resume_checkpoint()` and `SafeDrainGuard` (11h35m drain cap)
+       enable seamless multi-session chaining via `--resume-from <prev-slug>`.
 """
 
 from __future__ import annotations
@@ -31,17 +41,21 @@ from typing import Any
 # Job configuration (keep pinned and explicit at the top of the script)
 # ---------------------------------------------------------------------------
 JOB_SLUG = "__JOB_SLUG__"
-EXECUTION_MODE = "ddp"  # "ddp" (torchrun/accelerate) or "balanced_inference"
+EXECUTION_MODE = "__EXECUTION_MODE__"  # "workers" | "ddp" | "balanced"
 RESUME_KERNEL_SLUG = "__RESUME_KERNEL_SLUG__"  # Previous antigravity-* kernel slug
-MODEL_ID = ""  # e.g. "org/model-name"
+MODEL_ID = ""  # Optional: e.g. "org/model-name"
 MODEL_REVISION = ""  # Pin exact commit SHA or release tag before full runs
 SEED = 42
 SMOKE_MODE = True  # Set False only after smoke run passes and receipt is verified
-SMOKE_SAMPLES = 8  # Sample count processed in smoke mode for telemetry estimation
-FULL_SAMPLES = 1000  # Target sample count for full run ETA projection
-MAX_WALL_SEC = int(os.environ.get("AG_MAX_WALL_SEC", "42000"))  # 11h40m safe cap
+SMOKE_SAMPLES = 8  # Units processed in smoke mode for telemetry estimation
+FULL_SAMPLES = 1000  # Target units (steps / folds / trials / chunks) for full ETA
+PROGRESS_UNIT = (
+    "step"  # Neutral unit name: "step" | "epoch" | "fold_id" | "trial_id" | "chunk_id"
+)
+MAX_WALL_SEC = int(os.environ.get("AG_MAX_WALL_SEC", "41700"))  # 11h35m safe cap
 DRAIN_MARGIN_SEC = int(os.environ.get("AG_DRAIN_MARGIN_SEC", "300"))  # 5m flush buffer
 CHECKPOINT_SUBDIR = "checkpoints"
+SAVE_TOTAL_LIMIT = 1  # Keep only latest checkpoint in /kaggle/working (20 GB cap)
 PINNED_PACKAGES: list[str] = []  # __PINNED_PACKAGES__
 
 INPUT_ROOT = Path(os.environ.get("AG_INPUT_DIR", "/kaggle/input"))
@@ -63,6 +77,11 @@ SNAPSHOT_PACKAGES = (
     "numpy",
     "scipy",
     "pandas",
+    "scikit-learn",
+    "xgboost",
+    "lightgbm",
+    "catboost",
+    "optuna",
 )
 
 # Kaggle Dual T4 (Turing sm_75) has no NVLink; disable P2P/IB to prevent NCCL hangs.
@@ -70,7 +89,12 @@ os.environ.setdefault("NCCL_P2P_DISABLE", "1")
 os.environ.setdefault("NCCL_IB_DISABLE", "1")
 os.environ.setdefault("TORCH_NCCL_BLOCKING_WAIT", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+# Keep all caches & temporary files in /tmp so /kaggle/working stays within 20 GB.
+os.environ.setdefault("TMPDIR", "/tmp")
 os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
+os.environ.setdefault("TORCH_HOME", "/tmp/torch_cache")
+os.environ.setdefault("PIP_CACHE_DIR", "/tmp/pip_cache")
+os.environ.setdefault("XDG_CACHE_HOME", "/tmp/xdg_cache")
 
 
 def _install_pinned_packages(specs: list[str]) -> None:
@@ -221,7 +245,13 @@ def _check_dual_t4() -> dict[str, Any]:
 
 
 def _find_resume_checkpoint(resume_slug: str) -> Path | None:
-    """Locate the latest checkpoint mounted from a previous Kaggle kernel output."""
+    """Locate the latest checkpoint mounted from a previous Kaggle kernel output.
+
+    Shared across all GPU modes (`workers`, `ddp`, `balanced`):
+    - AI Training / LoRA: `checkpoints/checkpoint-<step>/` or `checkpoints/state.json`
+    - Data Science: `checkpoints/state.json` (plus OOF / Optuna SQLite study)
+    - Batch Inference: `checkpoints/state.json` (completed `chunk_id` list)
+    """
     if not resume_slug.strip():
         return None
     base = INPUT_ROOT / resume_slug.strip()
@@ -236,7 +266,6 @@ def _find_resume_checkpoint(resume_slug: str) -> Path | None:
     ckpt_root = base / CHECKPOINT_SUBDIR
     search_root = ckpt_root if ckpt_root.is_dir() else base
 
-    # Prefer HuggingFace/Trainer-style numbered checkpoint-* directories.
     step_dirs: list[tuple[int, Path]] = []
     for cand in search_root.iterdir():
         if cand.is_dir() and cand.name.startswith("checkpoint-"):
@@ -249,7 +278,7 @@ def _find_resume_checkpoint(resume_slug: str) -> Path | None:
         print(f"[RESUME] Found checkpoint directory: {chosen}", flush=True)
         return chosen
 
-    for fname in ("latest.pt", "checkpoint.pt", "state.json"):
+    for fname in ("state.json", "latest.pt", "checkpoint.pt"):
         cand = search_root / fname
         if cand.is_file():
             print(f"[RESUME] Found checkpoint file: {cand}", flush=True)
@@ -257,6 +286,39 @@ def _find_resume_checkpoint(resume_slug: str) -> Path | None:
 
     print(f"[RESUME] Using mounted previous output root: {search_root}", flush=True)
     return search_root
+
+
+def _load_resume_state(resume_from: Path | None) -> dict[str, Any]:
+    """Read neutral progress state (`checkpoints/state.json`) if present."""
+    if resume_from is None:
+        return {}
+    state_path = (
+        resume_from
+        if resume_from.is_file() and resume_from.suffix == ".json"
+        else (resume_from / "state.json" if resume_from.is_dir() else None)
+    )
+    if state_path is None or not state_path.is_file():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _prune_old_checkpoints(checkpoint_dir: Path, keep: int = SAVE_TOTAL_LIMIT) -> None:
+    """Enforce `save_total_limit` in /kaggle/working to stay within the 20 GB cap."""
+    if keep < 1 or not checkpoint_dir.is_dir():
+        return
+    step_dirs: list[tuple[int, Path]] = []
+    for cand in checkpoint_dir.iterdir():
+        if cand.is_dir() and cand.name.startswith("checkpoint-"):
+            suffix = cand.name.split("-", 1)[1]
+            if suffix.isdigit():
+                step_dirs.append((int(suffix), cand))
+    step_dirs.sort(key=lambda pair: pair[0])
+    for _, stale_dir in step_dirs[:-keep]:
+        shutil.rmtree(stale_dir, ignore_errors=True)
 
 
 def _collect_gpu_peak_vram() -> dict[str, Any]:
@@ -314,6 +376,108 @@ def _collect_outputs(output_dir: Path, paths: list[Path]) -> list[dict[str, Any]
     return records
 
 
+def run_independent_workers(
+    output_dir: Path,
+    checkpoint_dir: Path,
+    resume_from: Path | None,
+    smoke_mode: bool,
+    metrics: dict[str, Any],
+    drain: SafeDrainGuard | None = None,
+) -> list[Path]:
+    """Run 2 independent GPU workers pinned to `cuda:0` and `cuda:1` (no NCCL).
+
+    Ideal for Data Science (parallel K-Fold CV, Optuna trials, XGBoost/CatBoost/
+    LightGBM GPU) and AI batch inference (TTS, OCR, VLM, embeddings).
+    """
+    import torch
+
+    n_gpus = max(1, torch.cuda.device_count())
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    prev_state = _load_resume_state(resume_from)
+    completed: set[int] = {int(u) for u in prev_state.get("completed_units") or []}
+
+    total_units = SMOKE_SAMPLES if smoke_mode else FULL_SAMPLES
+    pending = [u for u in range(total_units) if u not in completed]
+    shards: list[list[int]] = [pending[i::n_gpus] for i in range(n_gpus)]
+
+    worker_path = Path("/tmp/gpu_independent_worker.py")
+    worker_code = '''"""Independent single-GPU worker (CUDA_VISIBLE_DEVICES)."""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+def main() -> None:
+    gpu_id = int(os.environ["AG_WORKER_GPU"])
+    units = json.loads(os.environ["AG_WORKER_UNITS"])
+    out_file = Path(os.environ["AG_WORKER_OUT"])
+    rem_sec = float(os.environ.get("AG_DRAIN_REMAINING_SEC", "41400"))
+    deadline = time.monotonic() + max(1.0, rem_sec)
+
+    done: list[int] = []
+    drained = False
+    for unit_id in units:
+        if time.monotonic() >= deadline:
+            drained = True
+            break
+        # TODO: Replace with fold training, Optuna trial, or batch inference
+        # using `cuda:0` (maps to physical `cuda:{gpu_id}` via CUDA_VISIBLE_DEVICES).
+        done.append(unit_id)
+
+    payload = {"gpu": gpu_id, "completed_units": done, "drained_early": drained}
+    out_file.write_text(json.dumps(payload, indent=2) + "\\n", encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+'''
+    worker_path.write_text(worker_code, encoding="utf-8")
+
+    procs: list[tuple[int, subprocess.Popen[str], Path]] = []
+    for gpu_idx in range(n_gpus):
+        shard_out = Path(f"/tmp/worker_gpu{gpu_idx}.json")
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
+        env["AG_WORKER_GPU"] = str(gpu_idx)
+        env["AG_WORKER_UNITS"] = json.dumps(shards[gpu_idx])
+        env["AG_WORKER_OUT"] = str(shard_out)
+        if drain is not None:
+            env["AG_DRAIN_REMAINING_SEC"] = str(int(drain.remaining_sec()))
+        print(
+            f"[WORKERS] Spawning cuda:{gpu_idx} worker ({len(shards[gpu_idx])} units)",
+            flush=True,
+        )
+        proc = subprocess.Popen([sys.executable, str(worker_path)], env=env)
+        procs.append((gpu_idx, proc, shard_out))
+
+    newly_completed: list[int] = []
+    worker_drained = False
+    for gpu_idx, proc, shard_out in procs:
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"GPU worker cuda:{gpu_idx} exited with code {rc}")
+        w_res = json.loads(shard_out.read_text(encoding="utf-8"))
+        newly_completed.extend(int(u) for u in w_res.get("completed_units") or [])
+        worker_drained = worker_drained or bool(w_res.get("drained_early"))
+
+    all_completed = sorted(completed.union(newly_completed))
+    state_file = checkpoint_dir / "state.json"
+    state = {
+        "mode": "workers",
+        "unit_type": PROGRESS_UNIT,
+        "completed_units": all_completed,
+        "total_units": total_units,
+        "workers": n_gpus,
+        "drained_early": worker_drained or bool(drain and drain.should_drain()),
+    }
+    state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+    metrics["samples_processed"] = max(len(newly_completed), 1)
+    metrics["full_samples"] = FULL_SAMPLES
+    metrics["latest_checkpoint"] = str(state_file.relative_to(output_dir).as_posix())
+    return [state_file]
+
+
 def run_ddp_training(
     output_dir: Path,
     checkpoint_dir: Path,
@@ -322,29 +486,25 @@ def run_ddp_training(
     metrics: dict[str, Any],
     drain: SafeDrainGuard | None = None,
 ) -> list[Path]:
-    """Launch a 2-GPU DDP training worker via torchrun (or accelerate launch).
+    """Launch a 2-GPU DDP training worker via torchrun with synchronized SafeDrain.
 
-    Replace the inline worker script below with your actual training loop
-    (DistributedDataParallel / HuggingFace Trainer / Accelerate).
+    Rank 0 checks `AG_DRAIN_REMAINING_SEC` each step and broadcasts `should_stop`
+    via `torch.distributed.broadcast` to all ranks before saving the checkpoint
+    so NCCL collectives never deadlock near Kaggle's 12h wall-clock limit.
     """
     import torch
 
     n_gpus = max(1, torch.cuda.device_count())
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     n_samples = SMOKE_SAMPLES if smoke_mode else FULL_SAMPLES
-    start_step = 0
-    if (
-        resume_from is not None
-        and resume_from.is_file()
-        and resume_from.suffix == ".json"
-    ):
-        prev = json.loads(resume_from.read_text(encoding="utf-8"))
-        start_step = int(prev.get("step", 0))
+    prev_state = _load_resume_state(resume_from)
+    start_step = int(prev_state.get("step", 0))
 
     worker_path = Path("/tmp/ddp_worker.py")
-    worker_code = '''"""Minimal Dual-T4 torchrun DDP worker template."""
+    worker_code = '''"""Dual-T4 torchrun DDP worker with SafeDrain broadcast."""
 import json
 import os
+import time
 from pathlib import Path
 import torch
 import torch.distributed as dist
@@ -358,19 +518,41 @@ def main() -> None:
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
 
-    model = DDP(torch.nn.Linear(128, 128).to(device), device_ids=[local_rank])
-    x = torch.randn(16, 128, device=device, dtype=torch.float16)
-    with torch.amp.autocast("cuda", dtype=torch.float16):
-        y = model(x).sum()
-    y.backward()
+    prev_step = int(os.environ.get("AG_START_STEP", "0"))
+    n_samples = int(os.environ.get("AG_N_SAMPLES", "8"))
+    rem_sec = float(os.environ.get("AG_DRAIN_REMAINING_SEC", "41400"))
+    deadline = time.monotonic() + max(1.0, rem_sec)
 
+    model = DDP(torch.nn.Linear(128, 128).to(device), device_ids=[local_rank])
+    completed = 0
+    drained_early = False
+    stop_flag = torch.zeros(1, dtype=torch.int32, device=device)
+
+    for step_idx in range(n_samples):
+        # Synchronize SafeDrain decision across all ranks before collectives/save.
+        if local_rank == 0:
+            stop_flag.fill_(1 if time.monotonic() >= deadline else 0)
+        dist.broadcast(stop_flag, src=0)
+        if int(stop_flag.item()) == 1:
+            drained_early = True
+            break
+
+        x = torch.randn(16, 128, device=device, dtype=torch.float16)
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            y = model(x).sum()
+        y.backward()
+        completed = step_idx + 1
+
+    dist.barrier()
     if local_rank == 0:
         out_path = Path(os.environ["AG_DDP_STATE_FILE"])
-        prev_step = int(os.environ.get("AG_START_STEP", "0"))
-        n_samples = int(os.environ.get("AG_N_SAMPLES", "8"))
         state = {
+            "mode": "ddp",
+            "unit_type": os.environ.get("AG_PROGRESS_UNIT", "step"),
             "world_size": world_size,
-            "step": prev_step + n_samples,
+            "step": prev_step + completed,
+            "completed_in_session": completed,
+            "drained_early": drained_early,
             "dtype": "float16",
         }
         out_path.write_text(json.dumps(state, indent=2) + "\\n", encoding="utf-8")
@@ -386,6 +568,7 @@ if __name__ == "__main__":
     env["AG_DDP_STATE_FILE"] = str(state_file)
     env["AG_START_STEP"] = str(start_step)
     env["AG_N_SAMPLES"] = str(n_samples)
+    env["AG_PROGRESS_UNIT"] = PROGRESS_UNIT
     if drain is not None:
         env["AG_DRAIN_REMAINING_SEC"] = str(int(drain.remaining_sec()))
 
@@ -408,8 +591,12 @@ if __name__ == "__main__":
         ]
     print(f"[DDP] Launching across {n_gpus} GPU(s): {' '.join(cmd)}", flush=True)
     subprocess.check_call(cmd, env=env)
+    _prune_old_checkpoints(checkpoint_dir, keep=SAVE_TOTAL_LIMIT)
 
-    metrics["samples_processed"] = n_samples
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    metrics["samples_processed"] = max(
+        int(saved.get("completed_in_session", n_samples)), 1
+    )
     metrics["full_samples"] = FULL_SAMPLES
     metrics["latest_checkpoint"] = str(state_file.relative_to(output_dir).as_posix())
     return [state_file]
@@ -417,6 +604,7 @@ if __name__ == "__main__":
 
 def run_balanced_inference(
     output_dir: Path,
+    checkpoint_dir: Path,
     resume_from: Path | None,
     smoke_mode: bool,
     metrics: dict[str, Any],
@@ -437,25 +625,60 @@ def run_balanced_inference(
         )
     """
     dtype = _select_t4_dtype()
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    prev_state = _load_resume_state(resume_from)
+    completed_chunks: list[int] = [
+        int(c) for c in prev_state.get("completed_units") or []
+    ]
     n_samples = SMOKE_SAMPLES if smoke_mode else FULL_SAMPLES
+    processed = 0
+    for chunk_id in range(n_samples):
+        if chunk_id in completed_chunks:
+            continue
+        if drain is not None and drain.should_drain():
+            print(
+                f"[DRAIN] Stopping balanced inference cleanly at chunk {chunk_id} "
+                f"({drain.reason()})",
+                flush=True,
+            )
+            break
+        completed_chunks.append(chunk_id)
+        processed += 1
+
+    state_file = checkpoint_dir / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "mode": "balanced",
+                "unit_type": "chunk_id",
+                "completed_units": sorted(set(completed_chunks)),
+                "total_units": n_samples,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     out_file = output_dir / (
         "smoke_inference.json" if smoke_mode else "inference_output.json"
     )
     payload = {
         "job": JOB_SLUG,
-        "mode": "balanced_inference",
+        "mode": "balanced",
         "device_map": "balanced",
         "dtype": str(dtype),
         "resume_from": str(resume_from) if resume_from else None,
         "smoke_mode": smoke_mode,
-        "samples": n_samples,
+        "samples": processed,
+        "drained_early": bool(drain and drain.should_drain()),
         "seed": SEED,
     }
     out_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    metrics["samples_processed"] = n_samples
+    metrics["samples_processed"] = max(processed, 1)
     metrics["full_samples"] = FULL_SAMPLES
+    metrics["latest_checkpoint"] = str(state_file.relative_to(output_dir).as_posix())
     print(f"[INFERENCE] Wrote {out_file}", flush=True)
-    return [out_file]
+    return [out_file, state_file]
 
 
 def _build_telemetry(
@@ -517,6 +740,7 @@ def main() -> int:
             "seed": SEED,
             "smoke_samples": SMOKE_SAMPLES,
             "full_samples": FULL_SAMPLES,
+            "progress_unit": PROGRESS_UNIT,
             "pinned_packages": PINNED_PACKAGES,
         },
         "hardware": hardware,
@@ -539,9 +763,19 @@ def main() -> int:
         receipt["packages"] = _collect_packages_snapshot(PINNED_PACKAGES)
         setup_sec = time.perf_counter() - t0
         t_work0 = time.perf_counter()
-        if EXECUTION_MODE == "balanced_inference":
+        if EXECUTION_MODE in {"balanced", "balanced_inference"}:
             produced = run_balanced_inference(
                 OUTPUT_DIR,
+                checkpoint_dir=CHECKPOINT_DIR,
+                resume_from=resume_path,
+                smoke_mode=SMOKE_MODE,
+                metrics=metrics,
+                drain=drain,
+            )
+        elif EXECUTION_MODE == "workers":
+            produced = run_independent_workers(
+                OUTPUT_DIR,
+                checkpoint_dir=CHECKPOINT_DIR,
                 resume_from=resume_path,
                 smoke_mode=SMOKE_MODE,
                 metrics=metrics,

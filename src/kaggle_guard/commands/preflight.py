@@ -125,6 +125,7 @@ def evaluate_smoke_promotion(
 
     est_full_sec = telemetry.get("estimated_full_sec")
     recommended_timeout: int | None = None
+    session_plan: dict[str, Any] | None = None
     if not isinstance(est_full_sec, (int, float)) or float(est_full_sec) <= 0.0:
         reasons.append(
             "Smoke receipt missing positive telemetry.estimated_full_sec "
@@ -134,9 +135,33 @@ def evaluate_smoke_promotion(
         buffered = math.ceil(float(est_full_sec) * timeout_buffer)
         rounded = max(min_full_timeout, ((buffered + 59) // 60) * 60)
         if rounded > MAX_KAGGLE_TIMEOUT_SEC:
+            est_hours = round(float(est_full_sec) / 3600.0, 2)
+            effective_hours_per_session = 10.5
+            est_sessions = max(2, math.ceil(est_hours / effective_hours_per_session))
+            per_session_raw = math.ceil(
+                (float(est_full_sec) / est_sessions) * timeout_buffer
+            )
+            per_session_timeout = min(
+                40800,
+                max(min_full_timeout, ((per_session_raw + 59) // 60) * 60),
+            )
+            session_plan = {
+                "estimated_total_hours": est_hours,
+                "effective_hours_per_session": effective_hours_per_session,
+                "estimated_sessions": est_sessions,
+                "recommended_timeout_per_session_sec": per_session_timeout,
+                "resume_strategy": (
+                    f"Split across ~{est_sessions} sessions with --timeout "
+                    f"{per_session_timeout} each; let SafeDrain flush "
+                    "checkpoints/state.json and chain sessions via "
+                    "`kaggle-guard init --resume-from <prev-slug>`."
+                ),
+            }
             reasons.append(
                 f"Auto-computed full timeout ({rounded}s = {rounded / 3600.0:.2f}h) "
-                f"exceeds Kaggle's {MAX_KAGGLE_TIMEOUT_SEC}s (12.0h) single-run limit."
+                f"exceeds Kaggle's {MAX_KAGGLE_TIMEOUT_SEC}s (12.0h) single-run limit. "
+                f"Suggested multi-session plan: ~{est_sessions} sessions x "
+                f"--timeout {per_session_timeout}s via --resume-from."
             )
         else:
             recommended_timeout = rounded
@@ -152,6 +177,7 @@ def evaluate_smoke_promotion(
         "estimated_full_sec": est_full_sec,
         "timeout_buffer": timeout_buffer,
         "recommended_timeout_sec": recommended_timeout,
+        "session_plan": session_plan,
         "gates_passed": len(reasons) == 0,
     }
     return promotion, recommended_timeout, reasons
@@ -371,6 +397,14 @@ def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                 f"est_full={promotion_block['estimated_full_sec']}s -> "
                 f"auto_timeout={promotion_block['recommended_timeout_sec']}s"
             )
+            splan = promotion_block.get("session_plan")
+            if isinstance(splan, dict):
+                splan_map = cast(dict[str, Any], splan)
+                print(
+                    f"  Plan:    ~{splan_map['estimated_sessions']} sessions x "
+                    f"--timeout {splan_map['recommended_timeout_per_session_sec']}s "
+                    f"(est_total={splan_map['estimated_total_hours']}h)"
+                )
         if quota_block.get("gpu_remaining_h") is not None:
             print(
                 f"  Quota:   {quota_block['gpu_remaining_h']:.2f}h / "

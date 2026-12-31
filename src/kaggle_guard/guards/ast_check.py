@@ -27,6 +27,7 @@ MULTI_GPU_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:from|import)\s+deepspeed\b"),
     re.compile(r"\bFullyShardedDataParallel\b"),
     re.compile(r"cuda:1\b"),
+    re.compile(r"\bCUDA_VISIBLE_DEVICES\b"),
     re.compile(r"\btorch\.multiprocessing\b"),
     re.compile(r"\bmp\.spawn\b"),
     re.compile(r"\btensor_parallel_size\b"),

@@ -113,20 +113,22 @@ def render_starter_template(
     slug: str,
     cpu_only: bool,
     pinned_packages: list[str] | None = None,
-    template: str = "gpu-t4",
+    template: str = "dual-t4",
     resume_slug: str = "",
+    execution_mode: str = "ddp",
 ) -> str:
     """Load starter template from package resources and substitute placeholders."""
     if cpu_only:
         tpl_name = "job_cpu.py"
-    elif template == "dual-t4":
-        tpl_name = "job_gpu_dual_t4_ddp.py"
-    else:
+    elif template == "gpu-t4":
         tpl_name = "job_gpu_t4.py"
+    else:
+        tpl_name = "job_gpu_dual_t4_ddp.py"
     content = (
         load_template_text(tpl_name)
         .replace("__JOB_SLUG__", slug)
         .replace("__RESUME_KERNEL_SLUG__", resume_slug)
+        .replace("__EXECUTION_MODE__", execution_mode)
     )
     pkgs = pinned_packages or []
     replacement = f"PINNED_PACKAGES: list[str] = {json.dumps(pkgs)}"

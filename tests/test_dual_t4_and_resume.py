@@ -67,13 +67,23 @@ def test_validate_and_preflight_warn_on_single_gpu_script_with_dual_t4(
     job_dir = fake_env["root"] / "job_single"
     assert (
         fake_env["run_cli"](
-            ["init", "--project", "demo", "--job", "single1", "--dir", str(job_dir)]
+            [
+                "init",
+                "--project",
+                "demo",
+                "--job",
+                "single1",
+                "--template",
+                "gpu-t4",
+                "--dir",
+                str(job_dir),
+            ]
         )
         == 0
     )
     capsys.readouterr()
 
-    # Default gpu-t4 starter has no multi-GPU primitives -> non-blocking warning
+    # Legacy single-GPU starter has no multi-GPU primitives -> warning
     vrc = fake_env["run_cli"](["validate", "--project", "demo", "--dir", str(job_dir)])
     assert vrc == 0
     captured = capsys.readouterr()
@@ -327,3 +337,44 @@ def test_dual_t4_template_find_resume_checkpoint_picks_latest_step(
 
     chosen = mod._find_resume_checkpoint("antigravity-demo-train-s1")
     assert chosen == ckpt_root / "checkpoint-500"
+
+    # Verify save_total_limit=1 pruning removes older checkpoints safely.
+    mod._prune_old_checkpoints(ckpt_root, keep=1)
+    remaining = sorted(p.name for p in ckpt_root.iterdir() if p.is_dir())
+    assert remaining == ["checkpoint-500"]
+
+
+def test_init_defaults_to_universal_dual_t4_with_modes_and_ddp_drain_sync(
+    fake_env: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Default init (no --template) scaffolds 2xT4 with SafeDrain + resume + /tmp cache.
+    for mode in ("workers", "ddp", "balanced"):
+        job_dir = fake_env["root"] / f"job_mode_{mode}"
+        rc = fake_env["run_cli"](
+            [
+                "init",
+                "--project",
+                "demo",
+                "--job",
+                f"m-{mode}",
+                "--mode",
+                mode,
+                "--dir",
+                str(job_dir),
+            ]
+        )
+        assert rc == 0
+        script = (job_dir / "run.py").read_text(encoding="utf-8")
+        assert f'EXECUTION_MODE = "{mode}"' in script
+        assert "dist.broadcast(stop_flag, src=0)" in script
+        assert "CUDA_VISIBLE_DEVICES" in script
+        assert 'TORCH_HOME", "/tmp/torch_cache"' in script
+        capsys.readouterr()
+        assert (
+            fake_env["run_cli"](
+                ["validate", "--project", "demo", "--dir", str(job_dir)]
+            )
+            == 0
+        )
+        assert "50% of GPU" not in capsys.readouterr().err

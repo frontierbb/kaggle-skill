@@ -385,3 +385,69 @@ def test_cpu_template_writes_telemetry_receipt_locally(
     assert tel["full_samples"] == 1000
     assert tel["samples_per_sec"] > 0
     assert tel["estimated_full_sec"] > 0
+
+
+def test_preflight_from_smoke_emits_session_plan_when_over_12h(
+    fake_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    venv_py = fake_env["root"] / "fake-venv" / "Scripts" / "python.exe"
+    venv_py.parent.mkdir(parents=True, exist_ok=True)
+    venv_py.write_text("", encoding="utf-8")
+    doctor = fake_env["doctor"]
+    monkeypatch.setattr(doctor, "detect_local_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "detect_ram_gb", lambda: 16.0)
+    monkeypatch.setenv("KAGGLE_HOST_PROFILE", str(fake_env["root"] / "hp_splan.json"))
+    fake_env["set_state"](
+        quota_stdout=(
+            "GPU weekly quota: 5h used, 25h remaining (30h total), resets 2026-12-31"
+        )
+    )
+
+    job_dir = fake_env["root"] / "job_splan"
+    assert (
+        fake_env["run_cli"](
+            ["init", "--project", "demo", "--job", "splan1", "--dir", str(job_dir)]
+        )
+        == 0
+    )
+    # 25 hours estimated -> ceil(25.0 / 10.5) == 3 sessions
+    smoke_receipt = fake_env["root"] / "smoke_over12.json"
+    smoke_receipt.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "telemetry": {
+                    "peak_vram_pct": 52.0,
+                    "estimated_full_sec": 90000.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+
+    rc = fake_env["run_cli"](
+        [
+            "preflight",
+            "--project",
+            "demo",
+            "--dir",
+            str(job_dir),
+            "--from-smoke",
+            str(smoke_receipt),
+            "--json",
+        ]
+    )
+    assert rc == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False
+    plan = report["promotion"]["session_plan"]
+    assert plan is not None
+    assert plan["estimated_total_hours"] == 25.0
+    assert plan["effective_hours_per_session"] == 10.5
+    assert plan["estimated_sessions"] == 3
+    assert 300 <= plan["recommended_timeout_per_session_sec"] <= 40800
+    assert "--resume-from" in plan["resume_strategy"]

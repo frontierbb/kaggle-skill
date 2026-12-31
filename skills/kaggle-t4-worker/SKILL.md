@@ -50,18 +50,18 @@ Whenever the plugin is used on a machine for the first time (or `~/.kaggle/antig
    - **Never** mount personal own-account notebooks/datasets/models outside the `antigravity-` prefix (blocked by `kaggle_guard.py`).
 2. Scaffold or bundle the job (always pass explicit `--project <project-lowercase>`):
    ```powershell
-   # Option 1: Single-file starter from assets/ (includes T4 guard, SMOKE_MODE, _run_result.json)
-   & $KG $GUARD init --project <project-lowercase> --job <short-job> --dir <job_dir>
-
-   # Option 1b: Dual T4 multi-GPU starter (torchrun DDP / device_map="balanced" + checkpoint resume)
-   & $KG $GUARD init --project <project-lowercase> --job <short-job> --template dual-t4 --dir <job_dir>
+   # Option 1 (default): Universal 2xT4 starter (SafeDrain + --resume-from + /tmp cache)
+   # Choose --mode: workers (DS K-Fold/Optuna/GBDT or AI batch inference), ddp (torchrun), or balanced (device_map='balanced')
+   kaggle-guard init --project <project-lowercase> --job <short-job> --mode workers --dir <job_dir>
+   kaggle-guard init --project <project-lowercase> --job <short-job> --mode ddp --dir <job_dir>
+   kaggle-guard init --project <project-lowercase> --job <short-job> --mode balanced --dir <job_dir>
 
    # Option 2: Multi-file Python project (<= 512 KB compressed -> deterministic self-contained run.py)
-   & $KG $GUARD bundle --project <project-lowercase> --job <short-job> `
+   kaggle-guard bundle --project <project-lowercase> --job <short-job> `
      --src <src_dir> --entry pkg/main.py --dir <job_dir>
 
-   # Resuming training after hitting --timeout (mounts previous output at /kaggle/input/<prev-slug>/):
-   & $KG $GUARD init --project <project-lowercase> --job <short-job>-s2 --template dual-t4 `
+   # Resuming across sessions after hitting --timeout / SafeDrain (mounts /kaggle/input/<prev-slug>/):
+   kaggle-guard init --project <project-lowercase> --job <short-job>-s2 --mode ddp `
      --resume-from antigravity-<project-lowercase>-<short-job> --dir <job_dir_s2>
    ```
 3. Run **one single `preflight` call** to refresh stale host profile (`doctor`), validate metadata/secrets/imports/`*_sources`, verify timeout-aware GPU quota vs `2.0h` reserve, and build the dry-run push plan:
@@ -135,7 +135,7 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 | `doctor [--json] [--no-save]` | Inspect local OS/CPU/RAM/GPU/Python & setup readiness; save host-to-Kaggle compatibility profile. |
 | `preflight --project P --dir D [--timeout S] [--from-smoke R] [--max-vram-pct 85] [--timeout-buffer 1.35] [--cpu-only] [--no-run] [--allow-below-reserve] [--refresh-host] [--json]` | Single-command preflight: refresh stale host profile, validate dir, evaluate optional 2-phase smoke telemetry gates (`peak_vram_pct < 85%`, auto `--timeout`), check quota vs `2.0h`, and emit dry-run approval JSON. |
 | `quota [--json]` | Weekly GPU/TPU quota vs `2.0h` minimum reserve buffer. |
-| `init --project P --job J [--dir D] [--template gpu-t4\|dual-t4] [--resume-from S] [--cpu-only] [--requirements F] [--allow-torch-override] [--kernel-source ...] [--dataset-source ...] [--model-source ...]` | Scaffold `kernel-metadata.json` + starter script from `assets/` (`gpu-t4`, `dual-t4` DDP/balanced inference, or CPU) with optional checkpoint resume mount. |
+| `init --project P --job J [--dir D] [--mode workers\|ddp\|balanced] [--template dual-t4\|gpu-t4] [--resume-from S] [--cpu-only] [--requirements F] [--allow-torch-override] [--kernel-source ...] [--dataset-source ...] [--model-source ...]` | Scaffold `kernel-metadata.json` + default 2×T4 starter (`workers` for DS/batch inference, `ddp` with synchronized SafeDrain, or `balanced` `device_map`, plus `/tmp` cache separation and checkpoint resume). |
 | `bundle --project P --job J --src S --entry E [--dir D] [--overflow-dataset-dir DS] [--no-gitignore] [--resume-from K] [--cpu-only] [--requirements F] [--allow-torch-override]` | Deterministically bundle a multi-file Python project (respects `.gitignore`, Shannon-entropy secret scan) into self-contained `run.py`; if > 512 KB, proposes pinned `git clone` or stages a versioned private dataset via `--overflow-dataset-dir`. |
 | `validate --project P --dir D [--cpu-only]` | Offline invariant, `*_sources` (incl. self-mount block), symlink, sibling-import AST, streaming + Shannon-entropy secret check, and Dual T4 multi-GPU utilization warning (`0` PASS, `2` BLOCKED). |
 | `push --project P --dir D --timeout S [--dry-run] [--no-run] [--allow-below-reserve]` | Validate, enforce `remaining - timeout >= reserve`, push Dual T4, write `run-manifest.json`, update index. |
@@ -155,5 +155,6 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 ---
 
 ## 3. Supporting Files
-- Templates (packaged inside wheel via `importlib.resources`): `src/kaggle_guard/templates/` (`job_gpu_t4.py`, `job_gpu_dual_t4_ddp.py`, `job_cpu.py`)
+- Templates (packaged inside wheel via `importlib.resources`): `src/kaggle_guard/templates/` (`job_gpu_dual_t4_ddp.py` default 2×T4 universal template, `job_gpu_t4.py`, `job_cpu.py`)
 - Kernel writing, Dual T4 `sm_75`, host compatibility, receipt schema, and multi-file packaging guide: [references/kernel_conventions.md](references/kernel_conventions.md)
+- Domain-specific 2×T4 recipes (LLM LoRA with `anhvth/opensloth`, Data Science K-Fold/Optuna/GBDT 2-worker, AI Batch Inference): [references/multi_gpu_recipes.md](references/multi_gpu_recipes.md)

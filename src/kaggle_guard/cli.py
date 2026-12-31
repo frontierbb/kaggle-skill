@@ -27,6 +27,12 @@ from kaggle_guard.commands.kernel import (
 from kaggle_guard.commands.preflight import cmd_preflight
 from kaggle_guard.commands.quota import cmd_quota
 from kaggle_guard.commands.setup import cmd_setup
+from kaggle_guard.commands.watch import (
+    DEFAULT_WATCH_INTERVAL_SEC,
+    DEFAULT_WATCH_MAX_ERRORS,
+    DEFAULT_WATCH_MAX_WAIT_SEC,
+    cmd_watch,
+)
 from kaggle_guard.config import (
     DEFAULT_DIAGNOSE_TAIL_LINES,
     DEFAULT_FULL_TIMEOUT_BUFFER,
@@ -344,6 +350,59 @@ def build_parser() -> argparse.ArgumentParser:
         help="Download/inspect even if status != COMPLETE or receipt failed.",
     )
 
+    p_w = sub.add_parser(
+        "watch",
+        help=(
+            "Lightweight local background watcher (0 LLM tokens): poll status "
+            "every 2-3 min and notify/auto-diagnose on COMPLETE/ERROR/CANCELLED."
+        ),
+    )
+    p_w.add_argument("slug")
+    p_w.add_argument(
+        "--interval",
+        type=int,
+        default=DEFAULT_WATCH_INTERVAL_SEC,
+        help="Poll interval in seconds (>= 30, default 150).",
+    )
+    p_w.add_argument(
+        "--max-wait",
+        type=int,
+        default=DEFAULT_WATCH_MAX_WAIT_SEC,
+        help="Maximum watch duration in seconds (default 45000 = 12.5h).",
+    )
+    p_w.add_argument(
+        "--max-errors",
+        type=int,
+        default=DEFAULT_WATCH_MAX_ERRORS,
+        help="Consecutive transient status errors before aborting (default 5).",
+    )
+    p_w.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Send native OS desktop notification on completion/failure.",
+    )
+    p_w.add_argument(
+        "--webhook",
+        default=None,
+        help="POST completion/failure JSON event to an http(s) webhook URL.",
+    )
+    p_w.add_argument(
+        "--event-file",
+        default=None,
+        help="Atomically write terminal JSON event to this local file path.",
+    )
+    p_w.add_argument(
+        "--no-diagnose",
+        action="store_true",
+        help="Skip automatic log diagnosis on ERROR/CANCELLED.",
+    )
+    p_w.add_argument(
+        "--auto-output",
+        default=None,
+        help="Automatically download & verify outputs into this dir on COMPLETE.",
+    )
+    p_w.add_argument("--json", action="store_true")
+
     p_di = sub.add_parser(
         "dataset-init",
         help="Initialize dataset-metadata.json for a private local upload.",
@@ -421,6 +480,7 @@ def main(argv: list[str] | None = None) -> int:
         "logs": cmd_logs,
         "diagnose": cmd_diagnose,
         "output": cmd_output,
+        "watch": cmd_watch,
         "dataset-init": cmd_dataset_init,
         "dataset-create": cmd_dataset_create,
         "dataset-version": cmd_dataset_version,

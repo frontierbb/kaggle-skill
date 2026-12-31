@@ -128,10 +128,11 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 | `push --project P --dir D --timeout S [--dry-run] [--no-run] [--allow-below-reserve]` | Validate, enforce `remaining - timeout >= reserve`, push Dual T4, write `run-manifest.json`, update index. |
 | `list (--project P \| --all-antigravity) [--include-legacy]` | List only `antigravity-*` kernels (personal notebooks hidden). |
 | `status <slug> [--with-quota] [--json]` | Check status (`0` COMPLETE/RUNNING/QUEUED, `3` ERROR/CANCELLED, `1` UNKNOWN/CLI error). |
-| `logs <slug> [--tail 120]` | Print latest execution logs (never streams/blocks). |
-| `diagnose <slug> [--tail 25] [--json]` | Classify kernel logs into structured error codes (`CUDA_OOM`, `SM75_DTYPE_UNSUPPORTED`, `DISK_LIMIT_20GB`, `DEP_CONFLICT`, etc.) with fix suggestions (`0` healthy/in-progress, `3` error). |
+| `logs <slug> [--tail 120] [--raw]` | Print latest execution logs (compacts `tqdm` progress bars by default; `--raw` disables compaction). |
+| `diagnose <slug> [--tail 25] [--json]` | Classify compacted kernel logs into structured error codes (`CUDA_OOM`, `SM75_DTYPE_UNSUPPORTED`, `DISK_LIMIT_20GB`, `DEP_CONFLICT`, etc.) with fix suggestions (`0` healthy/in-progress, `3` error). |
 | `files <slug>` | List output files produced by latest run. |
 | `output <slug> --out <dir> [--allow-failed]` | Verify `COMPLETE` status, download outputs, and validate `_run_result.json` SHA-256 integrity. |
+| `watch <slug> [--interval 150] [--desktop] [--webhook URL] [--event-file F] [--auto-output D] [--json]` | Local zero-LLM-token background watcher: polls status every 2–3 min (works even with `--no-internet` or `SIGKILL`), auto-diagnoses on error, and fires desktop/webhook/event-file wakeup. |
 | `dataset-init --project P --name N --dir D` | Create `dataset-metadata.json` (`antigravity-<P>-data-<N>`, ≤ 50 chars). |
 | `dataset-create --project P --dir D [--dry-run]` | Symlink/archive/streaming secret-scan & upload a **private** dataset (`-r zip`). |
 | `dataset-version --project P --dir D -m "note" [--dry-run]` | Push a new version of an existing private dataset. |

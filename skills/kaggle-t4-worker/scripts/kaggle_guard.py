@@ -80,6 +80,7 @@ BUNDLE_FIXED_DT = (2020, 1, 1, 0, 0, 0)
 RECEIPT_FILENAME = "_run_result.json"
 MANIFEST_FILENAME = "run-manifest.json"
 HOST_PROFILE_FILENAME = "antigravity_host_profile.json"
+DEFAULT_PROFILE_MAX_AGE_HOURS = 168.0
 PLACEHOLDER_USERNAMES = {
     "",
     "<your-kaggle-username>",
@@ -1823,6 +1824,222 @@ def cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     return EXIT_OK
 
 
+def _load_or_refresh_host_profile(
+    cfg: dict[str, Any],
+    force_refresh: bool = False,
+    max_age_hours: float = DEFAULT_PROFILE_MAX_AGE_HOURS,
+) -> tuple[dict[str, Any], bool]:
+    """Load cached host profile or rebuild it if missing, invalid, or stale."""
+    profile_path: Path = cfg["profile_file"]
+    if not force_refresh and profile_path.is_file():
+        try:
+            cached = json.loads(profile_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cached = None
+        if isinstance(cached, dict) and isinstance(cached.get("detected_at_utc"), str):
+            try:
+                ts = dt.datetime.strptime(
+                    cached["detected_at_utc"], "%Y-%m-%dT%H:%M:%SZ"
+                ).replace(tzinfo=dt.UTC)
+                age_h = (dt.datetime.now(dt.UTC) - ts).total_seconds() / 3600.0
+                if 0.0 <= age_h <= max_age_hours:
+                    return cached, False
+            except ValueError:
+                pass
+
+    profile = build_host_profile(cfg)
+    profile_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = profile_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, profile_path)
+    return profile, True
+
+
+def cmd_preflight(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    """Run host check, validate, timeout-aware quota check, and dry-run in one call."""
+    blocked_reasons: list[str] = []
+    warnings: list[str] = []
+
+    if not (60 <= args.timeout <= 43200):
+        blocked_reasons.append(
+            f"--timeout must be between 60 and 43200 seconds (got {args.timeout})."
+        )
+
+    profile, refreshed = _load_or_refresh_host_profile(
+        cfg,
+        force_refresh=args.refresh_host,
+        max_age_hours=args.max_profile_age_hours,
+    )
+    setup_info = profile.get("setup") or {}
+    if not setup_info.get("ready", False):
+        for act in setup_info.get("next_actions") or ["Plugin setup is incomplete."]:
+            blocked_reasons.append(f"Setup incomplete: {act}")
+
+    project = ""
+    try:
+        project = resolve_project(args.project)
+    except GuardBlocked as exc:
+        blocked_reasons.append(str(exc))
+
+    job_dir = Path(args.dir)
+    meta: dict[str, Any] | None = None
+    if project:
+        try:
+            meta = validate_kernel_dir(
+                job_dir, cfg, project=project, cpu_only=args.cpu_only
+            )
+        except GuardBlocked as exc:
+            blocked_reasons.append(str(exc))
+
+    resolved_dir = job_dir.resolve()
+    timeout_h = round(args.timeout / 3600.0, 2)
+    quota_block: dict[str, Any] = {
+        "gpu_quota_required": not args.cpu_only and not args.no_run,
+        "reserve_hours": cfg["reserve_hours"],
+        "timeout_hours": timeout_h,
+        "below_reserve": False,
+        "requires_below_reserve_approval": False,
+    }
+    if not args.cpu_only and not args.no_run and setup_info.get("ready", False):
+        try:
+            q = fetch_quota(cfg)
+        except Exception as exc:
+            blocked_reasons.append(f"Could not verify GPU quota: {exc}")
+        else:
+            rem = q["gpu_remaining_h"]
+            total_h = q["gpu_total_h"]
+            reserve_h = cfg["reserve_hours"]
+            if rem is None:
+                blocked_reasons.append(
+                    "Could not parse remaining GPU quota from `kaggle quota` output."
+                )
+            else:
+                projected = round(rem - (args.timeout / 3600.0), 2)
+                below = rem < reserve_h or projected < reserve_h
+                quota_block.update(
+                    {
+                        "gpu_remaining_h": rem,
+                        "gpu_total_h": total_h,
+                        "projected_remaining_h": projected,
+                        "refresh_at": q["refresh_at"],
+                        "below_reserve": below,
+                        "requires_below_reserve_approval": below,
+                    }
+                )
+                if rem <= 0.0:
+                    blocked_reasons.append(
+                        "GPU weekly quota is exhausted (0.00h remaining)."
+                    )
+                elif below and not args.allow_below_reserve:
+                    blocked_reasons.append(
+                        f"Projected GPU quota {rem:.2f}h - {timeout_h:.2f}h = "
+                        f"{projected:.2f}h is below reserve {reserve_h:.2f}h "
+                        "(needs explicit --allow-below-reserve approval)."
+                    )
+                elif args.allow_below_reserve and projected < 0.0:
+                    warnings.append(
+                        f"Timeout ({timeout_h:.2f}h) exceeds remaining GPU quota "
+                        f"({rem:.2f}h); run may be cut off."
+                    )
+
+    sources = list(args.source or [])
+    target_block: dict[str, Any] = {}
+    artifacts_block: dict[str, Any] = {}
+    dry_run_command = ""
+
+    if meta is not None and project:
+        for k in (
+            "dataset_sources",
+            "competition_sources",
+            "kernel_sources",
+            "model_sources",
+        ):
+            sources.extend(meta.get(k) or [])
+        slug = str(meta["title"])
+        username = _require_username(cfg)
+        shape_label = "CPU" if args.cpu_only else ALLOWED_MACHINE_SHAPE
+        kaggle_args = [
+            "kernels",
+            "push",
+            "-p",
+            str(resolved_dir),
+            "--timeout",
+            str(args.timeout),
+        ]
+        if not args.cpu_only:
+            kaggle_args.extend(["--accelerator", ALLOWED_MACHINE_SHAPE])
+        if args.no_run:
+            kaggle_args.append("--no-run")
+        dry_run_command = f"kaggle {' '.join(kaggle_args)}"
+
+        code_path = (resolved_dir / str(meta["code_file"])).resolve()
+        meta_path = resolved_dir / "kernel-metadata.json"
+        target_block = {
+            "id": meta["id"],
+            "slug": slug,
+            "project": project,
+            "collection": f"antigravity-{project}",
+            "is_private": meta["is_private"],
+            "machine_shape": shape_label,
+            "enable_tpu": meta["enable_tpu"],
+            "timeout_sec": args.timeout,
+            "timeout_hours": timeout_h,
+            "kaggle_url": f"https://www.kaggle.com/code/{username}/{slug}",
+            "kaggle_search_url": (
+                f"https://www.kaggle.com/work/code?search=antigravity-{project}-"
+            ),
+        }
+        artifacts_block = {
+            "code_file": meta["code_file"],
+            "code_sha256": _sha256_file(code_path),
+            "metadata_sha256": _sha256_file(meta_path),
+            "bundle_sha256": _extract_bundle_sha256(code_path),
+        }
+
+    ok = len(blocked_reasons) == 0
+    report: dict[str, Any] = {
+        "ok": ok,
+        "blocked_reasons": blocked_reasons,
+        "warnings": warnings,
+        "host_profile_refreshed": refreshed,
+        "setup_ready": bool(setup_info.get("ready", False)),
+        "compatibility": profile.get("compatibility") or {},
+        "target": target_block,
+        "quota": quota_block,
+        "sources": sources,
+        "artifacts": artifacts_block,
+        "dry_run_command": dry_run_command,
+    }
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        status_tag = "PASS" if ok else "BLOCKED"
+        print(f"[PREFLIGHT {status_tag}] {target_block.get('id', str(resolved_dir))}")
+        if target_block:
+            print(
+                f"  Target:  {target_block['id']} | "
+                f"shape={target_block['machine_shape']} | "
+                f"timeout={args.timeout}s | coll={target_block['collection']}"
+            )
+        if quota_block.get("gpu_remaining_h") is not None:
+            print(
+                f"  Quota:   {quota_block['gpu_remaining_h']:.2f}h / "
+                f"{quota_block['gpu_total_h']:.2f}h -> projected "
+                f"{quota_block['projected_remaining_h']:.2f}h "
+                f"(reserve {quota_block['reserve_hours']:.2f}h, "
+                f"reset {quota_block.get('refresh_at')})"
+            )
+        if dry_run_command:
+            print(f"  Dry-run: {dry_run_command}")
+        for w in warnings:
+            print(f"  [WARN]   {w}", file=sys.stderr)
+        for reason in blocked_reasons:
+            print(f"  [BLOCK]  {reason}", file=sys.stderr)
+
+    return EXIT_OK if ok else EXIT_BLOCKED
+
+
 def cmd_quota(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     """Print weekly GPU/TPU quota status against the reserve buffer."""
     info = fetch_quota(cfg)
@@ -2493,6 +2710,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not write ~/.kaggle/antigravity_host_profile.json.",
     )
 
+    p_pf = sub.add_parser(
+        "preflight",
+        help=(
+            "Run host profile check, validate, timeout-aware quota check, and "
+            "dry-run push in one command for 1-shot approval."
+        ),
+    )
+    p_pf.add_argument("--dir", required=True)
+    p_pf.add_argument("--project", required=True)
+    p_pf.add_argument(
+        "--timeout", type=int, default=1200, help="Run timeout in seconds (60..43200)."
+    )
+    p_pf.add_argument("--cpu-only", action="store_true")
+    p_pf.add_argument("--no-run", action="store_true")
+    p_pf.add_argument("--allow-below-reserve", action="store_true")
+    p_pf.add_argument("--refresh-host", action="store_true")
+    p_pf.add_argument(
+        "--max-profile-age-hours",
+        type=float,
+        default=DEFAULT_PROFILE_MAX_AGE_HOURS,
+        help="Auto-refresh host profile when older than this many hours (default 168).",
+    )
+    p_pf.add_argument("--source", action="append", default=[])
+    p_pf.add_argument("--json", action="store_true")
+
     p_q = sub.add_parser(
         "quota", help="Show Kaggle GPU/TPU weekly quota and check reserve buffer."
     )
@@ -2688,6 +2930,7 @@ def main() -> int:
     cfg = load_config()
     handlers = {
         "doctor": cmd_doctor,
+        "preflight": cmd_preflight,
         "quota": cmd_quota,
         "init": cmd_init,
         "bundle": cmd_bundle,

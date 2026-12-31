@@ -38,37 +38,34 @@ Whenever the plugin is used on a machine for the first time (or `~/.kaggle/antig
   - **`local_tier == "cpu-only"`**: run short-timeout smoke tests directly on Kaggle rather than trying to run GPU smoke tests locally.
   - **`kaggle_uv_python` drift**: use `--requirements` (Tier 1, keeps Kaggle PyTorch+CUDA) by default, or an isolated `/tmp` `uv` venv matching local Python (Tier 2) if dependencies conflict with Kaggle's Python.
 
-### Step A — Check Quota & Resolve Sources
-1. Run `kaggle_guard.py quota` to inspect remaining weekly GPU hours against the **hard minimum `2.0h` reserve buffer**.
-2. Source hierarchy for **every** model or dataset:
+### Step A — Prepare Job & Run Single-Command `preflight` (Host + Quota + Validate + Dry-Run)
+1. Resolve model/data sources first:
    - **Priority 1 — HuggingFace / GitHub:** Search HuggingFace Hub and GitHub first. Verify the **license** and pin exact commit SHA / model revision.
    - **Priority 2 — Fallback (only if unavailable on HF/GitHub):** Stop and report to the user, then ask whether to use a **public/approved Kaggle Dataset** (`dataset_sources`), a **Kaggle Competition** (`competition_sources`), or **local data** (uploaded as a **private** dataset `antigravity-<project>-data-<name>`).
    - **Never** mount personal own-account notebooks/datasets/models outside the `antigravity-` prefix (blocked by `kaggle_guard.py`).
+2. Scaffold or bundle the job (always pass explicit `--project <project-lowercase>`):
+   ```powershell
+   # Option 1: Single-file starter from assets/ (includes T4 guard, SMOKE_MODE, _run_result.json)
+   & $KG $GUARD init --project <project-lowercase> --job <short-job> --dir <job_dir>
+
+   # Option 2: Multi-file Python project (<= 512 KB compressed -> deterministic self-contained run.py)
+   & $KG $GUARD bundle --project <project-lowercase> --job <short-job> `
+     --src <src_dir> --entry pkg/main.py --dir <job_dir>
+   ```
+3. Run **one single `preflight` call** to refresh stale host profile (`doctor`), validate metadata/secrets/imports/`*_sources`, verify timeout-aware GPU quota vs `2.0h` reserve, and build the dry-run push plan:
+   ```powershell
+   & $KG $GUARD preflight --dir <job_dir> --project <project-lowercase> --timeout 600 --json
+   ```
 
 ### Step B — One-Shot Preflight Approval (HARD STOP before `push` / `dataset-create`)
-Send **one concise block** and wait for the user's explicit confirmation:
+Using the JSON returned by `preflight`, send **one concise block** and wait for the user's explicit confirmation:
 - **Task & est. runtime:** What runs + smoke vs full + expected minutes + `--timeout` value.
 - **Quota:** `<remaining>h / <total>h` GPU, projected after timeout `<rem - timeout>h` vs reserve `2.0h` (resets `<refreshAt>`). If `< 2.0h`, warn loudly and ask whether to authorize `--allow-below-reserve`.
 - **Target & Virtual Collection:** `<kaggle-username>/antigravity-<project>-<job>` (≤ 50 chars, `private`, `NvidiaTeslaT4`, `TPU=off`) → collection `antigravity-<project>`.
 - **Data / Model Sources:** Exact repo/URL/ID + pinned revision/commit + license + any local upload size.
 
-### Step C — Scaffold (or Bundle), Validate, Smoke Run, Push
-Every project-scoped command requires an **explicit `--project <project-lowercase>`** (no silent cwd fallback).
-
+### Step C — Push (Only After Explicit User Approval)
 ```powershell
-# Option 1: Single-file starter from assets/ (includes T4 guard, SMOKE_MODE, _run_result.json)
-& $KG $GUARD init --project <project-lowercase> --job <short-job> --dir <job_dir>
-
-# Option 2: Multi-file Python project (<= 512 KB compressed -> deterministic self-contained run.py)
-& $KG $GUARD bundle --project <project-lowercase> --job <short-job> `
-  --src <src_dir> --entry pkg/main.py --dir <job_dir>
-
-# Offline validate (prefix, collision, *_sources, CPU/T4 shape, symlinks, sibling imports, streaming secret scan)
-& $KG $GUARD validate --dir <job_dir> --project <project-lowercase>
-
-# Dry-run with live quota check (projected = remaining - timeout)
-& $KG $GUARD push --dir <job_dir> --project <project-lowercase> --timeout 600 --dry-run
-
 # After user approves, push (writes run-manifest.json + updates Virtual Collection index)
 & $KG $GUARD push --dir <job_dir> --project <project-lowercase> --timeout 600 `
   --purpose "<1-line summary>" --source "hf:<org/repo>@<rev>"
@@ -97,6 +94,7 @@ Prefer a short **smoke run** (`SMOKE_MODE = True`, small slice, short `--timeout
 | Command | Purpose |
 | :--- | :--- |
 | `doctor [--json] [--no-save]` | Inspect local OS/CPU/RAM/GPU/Python & setup readiness; save host-to-Kaggle compatibility profile. |
+| `preflight --project P --dir D [--timeout S] [--cpu-only] [--no-run] [--allow-below-reserve] [--refresh-host] [--json]` | Single-command preflight: auto-refresh stale host profile, validate dir, check timeout-aware quota vs `2.0h`, and emit dry-run approval JSON. |
 | `quota [--json]` | Weekly GPU/TPU quota vs `2.0h` minimum reserve buffer. |
 | `init --project P --job J [--dir D] [--cpu-only] [--requirements F] [--allow-torch-override] [--kernel-source ...] [--dataset-source ...] [--model-source ...]` | Scaffold `kernel-metadata.json` + starter script from `assets/` (with optional pinned packages). |
 | `bundle --project P --job J --src S --entry E [--dir D] [--cpu-only] [--requirements F] [--allow-torch-override]` | Deterministically bundle a multi-file Python project into self-contained `run.py` with SHA-256 check, env snapshot & receipt. |
